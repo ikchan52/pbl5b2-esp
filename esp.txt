@@ -1,0 +1,1068 @@
+/*
+ * ============================================================================
+ *  AquaHub Water Refill — ESP32 DevKit V1 (WROOM-32, 38 pin)
+ *  Single-file firmware (Voucher + Shared Scanner Poin + Mutex HTTP + NVS)
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <SoftwareSerial.h>
+#include <DFRobotDFPlayerMini.h>
+#include <Preferences.h>
+
+// Stack task loop() dinaikkan: HTTPS (mbedTLS) dipanggil dari loop saat cek voucher / QR
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
+// ============================================================================
+//  KONFIGURASI
+// ============================================================================
+
+// ---- Identitas Tipe Mesin (Database Cloud Supabase) ----
+const char* MACHINE_TYPE = "water_charger";
+
+// ---- Pin ----
+#define RELAY_PIN       4
+#define FLOW_PIN        5
+#define LAMP_PIN        12
+#define TRIG_PIN_1      13
+#define ECHO_PIN_1      14
+#define TRIG_PIN_2      26
+#define ECHO_PIN_2      27
+#define SCANNER_RX      16    // Hijau  NO.A8
+#define SCANNER_TX      17    // Kuning NO.A9
+#define LCD_RX          32    // Kuning NO.J13
+#define LCD_TX          33    // Biru   NO.J12
+#define DFPLAYER_RX     18
+#define DFPLAYER_TX     19
+
+// Pompa: relay active-LOW
+#define PUMP_ON         LOW
+#define PUMP_OFF        HIGH
+
+#define DF_TX_ONLY      1
+
+// ---- WiFi & server ----
+const char* WIFI_SSID   = "AquaHub";
+const char* WIFI_PASS   = "12345678";
+const char* SERVER_BASE = "https://pardonless-superthoroughly-santo.ngrok-free.dev/api";
+const unsigned long PING_INTERVAL_MS = 15000;
+
+// ---- Flow & sensor botol ----
+const float PULSES_PER_LITRE   = 410.0f;
+const float BOTOL_THRESHOLD    = 15.0f;
+const unsigned long SENSOR_INTERVAL_MS = 40;
+const unsigned long BOTTLE_CONFIRM_MS  = 400;
+const unsigned long BOTTLE_LOST_MS     = 500;
+const int STOP_EARLY_ML        = 0;
+
+// ---- Timeout & pengaman pompa ----
+const int  COUNTDOWN_SEC           = 35;
+const unsigned long NO_FLOW_TIMEOUT_MS = 8000;
+const unsigned long MAX_FILL_MS    = 240000;
+const unsigned long SCAN_FAILSAFE_MS = 120000;
+
+// ---- Voucher ----
+const size_t VOUCHER_MIN_LEN = 4;
+const size_t VOUCHER_MAX_LEN = 32;
+
+// ---- Audio ----
+const uint8_t DF_VOLUME = 30;
+
+// ---- Nama layar ----
+#define SCREEN_NET_ERROR   "SCREEN:VOUCHER_GAGAL"
+#define SCREEN_FILL_ERROR  "SCREEN:MULAI"
+
+// ---- Antrean log di NVS ----
+const uint8_t MAX_PENDING = 10;
+
+// ============================================================================
+//  OBJEK & VARIABEL GLOBAL
+// ============================================================================
+HardwareSerial ScannerSerial(2);
+HardwareSerial LcdSerial(1);
+SoftwareSerial DFSerial;
+DFRobotDFPlayerMini myDFPlayer;
+bool isVoiceReady = false;
+
+Preferences prefs;
+SemaphoreHandle_t httpMutex = NULL;
+SemaphoreHandle_t pendMutex = NULL;
+
+const int HTTP_BUSY = -100;
+const int HTTP_FAIL = -101;
+
+String macAddr = "";
+volatile bool isMaintenance = false;
+bool lastMaintenanceState = false;
+volatile uint8_t pendingCount = 0;
+
+// ---- Sesi Poin (Shared Scanner untuk Smart Waste Bin) ----
+volatile bool poinSessionActive = false;
+volatile bool stopPoinRequested = false;
+volatile int  latestSessionPoin = 0;
+int           lastSentPoin = -1;
+unsigned long poinScreenStartMs = 0;
+
+// ---- Flow ----
+volatile unsigned long pulseCount = 0;
+volatile bool hitungFlow = false;
+unsigned long totalPulses = 0;
+int targetMl = 0;
+
+// ---- State mesin ----
+enum State {
+  MENU_AWAL,
+  MODE_SCAN_QRIS,
+  MODE_SCAN_POIN,
+  MODE_POIN_AKTIF,
+  TAMPIL_VOUCHER_SUKSES,
+  MENUNGGU_BOTOL,
+  MENGISI
+};
+State state = MENU_AWAL;
+String activeVoucher = "";
+bool isPaused = false;
+bool lastBottleUIState = false;
+unsigned long pauseStart = 0;
+unsigned long tampilSuksesStart = 0;
+unsigned long waitingBottleStart = 0;
+unsigned long scanStartMs = 0;
+unsigned long fillStartMs = 0;
+unsigned long lastFlowMs = 0;
+unsigned long lastCalcMs = 0;
+int lastRemaining = COUNTDOWN_SEC;
+
+// ---- Buffer serial ----
+String lcdBuffer = "";
+String scannerBuffer = "";
+unsigned long lastLcdCharMs = 0;
+unsigned long lastScannerCharMs = 0;
+
+// ---- Sensor botol ----
+bool hit1 = false, hit2 = false;
+unsigned long hitSinceMs = 0;
+unsigned long lastSeenMs = 0;
+unsigned long lastSampleMs = 0;
+uint8_t sensorTurn = 0;
+
+// ============================================================================
+//  AUDIO (antrean + putar langsung)
+// ============================================================================
+struct AudioItem { uint8_t track; uint16_t durMs; };
+#define MAX_QUEUE 6
+AudioItem audioQueue[MAX_QUEUE];
+uint8_t audioHead = 0, audioTail = 0;
+unsigned long lastPlayMs = 0;
+uint16_t currentAudioDelay = 0;
+
+void queueSuara(uint8_t nomor, uint16_t durMs = 1500) {
+  if (!isVoiceReady) return;
+  uint8_t next = (audioTail + 1) % MAX_QUEUE;
+  if (next == audioHead) return;
+  audioQueue[audioTail] = { nomor, durMs };
+  audioTail = next;
+}
+
+void forcePlaySuara(uint8_t nomor, uint16_t durMs = 1500) {
+  if (!isVoiceReady) return;
+  audioHead = audioTail = 0;
+  myDFPlayer.play(nomor);
+  lastPlayMs = millis();
+  currentAudioDelay = durMs;
+}
+
+void processAudioQueue() {
+  if (!isVoiceReady || audioHead == audioTail) return;
+  if (millis() - lastPlayMs < currentAudioDelay) return;
+  AudioItem it = audioQueue[audioHead];
+  audioHead = (audioHead + 1) % MAX_QUEUE;
+  myDFPlayer.play(it.track);
+  lastPlayMs = millis();
+  currentAudioDelay = it.durMs;
+}
+
+// ============================================================================
+//  LAMPU
+// ============================================================================
+enum LampMode : uint8_t { LAMP_SOLID, LAMP_BLINK, LAMP_BREATH };
+LampMode lampMode = LAMP_SOLID;
+LampMode lampApplied = LAMP_BREATH;
+int lampBrightness = 255;
+int lampFade = -5;
+bool lampBlinkOn = false;
+unsigned long lastLampMs = 0;
+
+void setLamp(uint8_t m) {
+  LampMode mode = static_cast<LampMode>(m);
+  if (mode == lampMode) return;
+  lampMode = mode;
+  lampBrightness = 255;
+  lampFade = -5;
+  lastLampMs = 0;
+}
+
+void updateLamp() {
+  unsigned long now = millis();
+  switch (lampMode) {
+    case LAMP_BLINK:
+      if (now - lastLampMs >= 500) {
+        lastLampMs = now;
+        lampBlinkOn = !lampBlinkOn;
+        analogWrite(LAMP_PIN, lampBlinkOn ? 255 : 0);
+      }
+      break;
+    case LAMP_BREATH:
+      if (now - lastLampMs >= 20) {
+        lastLampMs = now;
+        lampBrightness += lampFade;
+        if (lampBrightness >= 255) { lampBrightness = 255; lampFade = -5; }
+        if (lampBrightness <= 10)  { lampBrightness = 10;  lampFade = 5;  }
+        analogWrite(LAMP_PIN, lampBrightness);
+      }
+      break;
+    default:
+      if (lampApplied != LAMP_SOLID) analogWrite(LAMP_PIN, 255);
+      break;
+  }
+  lampApplied = lampMode;
+}
+
+void waitService(unsigned long ms) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    processAudioQueue();
+    updateLamp();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ============================================================================
+//  POMPA & FLOW
+// ============================================================================
+inline void pumpOn()  { digitalWrite(RELAY_PIN, PUMP_ON); }
+inline void pumpOff() { digitalWrite(RELAY_PIN, PUMP_OFF); }
+
+void IRAM_ATTR flowISR() {
+  if (hitungFlow) pulseCount = pulseCount + 1;
+}
+
+unsigned long takePulses() {
+  noInterrupts();
+  unsigned long p = pulseCount;
+  pulseCount = 0;
+  interrupts();
+  return p;
+}
+
+uint32_t pulsesToMl(unsigned long pulses) {
+  return (uint32_t)((float)pulses * 1000.0f / PULSES_PER_LITRE);
+}
+
+// ============================================================================
+//  SENSOR ULTRASONIK
+// ============================================================================
+float getDistance(int trig, int echo) {
+  digitalWrite(trig, LOW);  delayMicroseconds(2);
+  digitalWrite(trig, HIGH); delayMicroseconds(10);
+  digitalWrite(trig, LOW);
+  unsigned long d = pulseIn(echo, HIGH, 3000);
+  if (d == 0) return 999.0f;
+  return d * 0.0343f / 2.0f;
+}
+
+void resetBottleSensor() {
+  hit1 = hit2 = false;
+  hitSinceMs = 0;
+  lastSeenMs = 0;
+}
+
+void sampleBottleSensors() {
+  unsigned long now = millis();
+  if (now - lastSampleMs < SENSOR_INTERVAL_MS) return;
+  lastSampleMs = now;
+
+  if (sensorTurn == 0) {
+    float d = getDistance(TRIG_PIN_1, ECHO_PIN_1);
+    hit1 = (d > 1.0f && d <= BOTOL_THRESHOLD);
+  } else {
+    float d = getDistance(TRIG_PIN_2, ECHO_PIN_2);
+    hit2 = (d > 1.0f && d <= BOTOL_THRESHOLD);
+  }
+  sensorTurn ^= 1;
+
+  if (hit1 || hit2) {
+    lastSeenMs = now;
+    if (hitSinceMs == 0) hitSinceMs = now;
+  } else {
+    hitSinceMs = 0;
+  }
+}
+
+bool bottleReady()  { return hitSinceMs != 0 && millis() - hitSinceMs >= BOTTLE_CONFIRM_MS; }
+bool bottleGone()   { return millis() - lastSeenMs >= BOTTLE_LOST_MS; }
+bool bottleStable() { return lastBottleUIState ? !bottleGone() : bottleReady(); }
+
+// ============================================================================
+//  ANTREAN LOG DI NVS
+// ============================================================================
+static String pk(const char* p, uint8_t i) { return String(p) + String(i); }
+
+void pendingInit() {
+  prefs.begin("reflog", false);
+  uint8_t n = prefs.getUChar("n", 0);
+  if (n > MAX_PENDING) { n = MAX_PENDING; prefs.putUChar("n", n); }
+  pendingCount = n;
+}
+
+static void pendingDropFirstLocked() {
+  uint8_t n = prefs.getUChar("n", 0);
+  if (n == 0) { pendingCount = 0; return; }
+  for (uint8_t i = 1; i < n; i++) {
+    prefs.putString(pk("r", i - 1).c_str(), prefs.getString(pk("r", i).c_str(), ""));
+    prefs.putString(pk("v", i - 1).c_str(), prefs.getString(pk("v", i).c_str(), ""));
+    prefs.putUInt(pk("m", i - 1).c_str(), prefs.getUInt(pk("m", i).c_str(), 0));
+  }
+  prefs.putUChar("n", n - 1);
+  pendingCount = n - 1;
+}
+
+void pendingDropFirst() {
+  xSemaphoreTake(pendMutex, portMAX_DELAY);
+  pendingDropFirstLocked();
+  xSemaphoreGive(pendMutex);
+}
+
+void pendingAdd(const String& ref, const String& voucher, uint32_t ml) {
+  xSemaphoreTake(pendMutex, portMAX_DELAY);
+  uint8_t n = prefs.getUChar("n", 0);
+  if (n >= MAX_PENDING) {
+    Serial.println("Antrean log penuh, entri terlama dibuang");
+    pendingDropFirstLocked();
+    n = prefs.getUChar("n", 0);
+  }
+  prefs.putString(pk("r", n).c_str(), ref);
+  prefs.putString(pk("v", n).c_str(), voucher);
+  prefs.putUInt(pk("m", n).c_str(), ml);
+  prefs.putUChar("n", n + 1);
+  pendingCount = n + 1;
+  xSemaphoreGive(pendMutex);
+}
+
+bool pendingPeek(String& ref, String& voucher, uint32_t& ml) {
+  xSemaphoreTake(pendMutex, portMAX_DELAY);
+  uint8_t n = prefs.getUChar("n", 0);
+  bool ok = (n > 0);
+  if (ok) {
+    ref     = prefs.getString("r0", "");
+    voucher = prefs.getString("v0", "");
+    ml      = prefs.getUInt("m0", 0);
+  } else {
+    pendingCount = 0;
+  }
+  xSemaphoreGive(pendMutex);
+  return ok;
+}
+
+void enqueueLog(const String& voucher, uint32_t ml) {
+  String ref = String(esp_random(), HEX) + String(esp_random(), HEX);
+  pendingAdd(ref, voucher, ml);
+  Serial.println("Log masuk antrean: " + voucher + " / " + String(ml) + " mL");
+}
+
+// ============================================================================
+//  HTTP (satu pintu, dijaga mutex)
+// ============================================================================
+int httpPostJson(const char* path, const String& body, String* out, uint32_t lockWaitMs) {
+  if (WiFi.status() != WL_CONNECTED) return -1;
+  if (xSemaphoreTake(httpMutex, pdMS_TO_TICKS(lockWaitMs)) != pdTRUE) return HTTP_BUSY;
+
+  int code = HTTP_FAIL;
+  {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setConnectTimeout(5000);
+    http.setTimeout(5000);
+    if (http.begin(client, String(SERVER_BASE) + path)) {
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("ngrok-skip-browser-warning", "69420");
+      code = http.POST(body);
+      if (out && code > 0) *out = http.getString();
+      http.end();
+    }
+  }
+  xSemaphoreGive(httpMutex);
+  return code;
+}
+
+bool voucherValid(const String& c) {
+  if (c.length() < VOUCHER_MIN_LEN || c.length() > VOUCHER_MAX_LEN) return false;
+  for (size_t i = 0; i < c.length(); i++) {
+    char ch = c[i];
+    if (!(isAlphaNumeric(ch) || ch == '-' || ch == '_')) return false;
+  }
+  return true;
+}
+
+int checkVoucher(const String& code) {
+  StaticJsonDocument<192> req;
+  req["mac_address"]  = macAddr;
+  req["voucher_code"] = code;
+  String body;
+  serializeJson(req, body);
+
+  String resp;
+  int httpCode = httpPostJson("/mesin/check-voucher", body, &resp, 6000);
+  if (httpCode <= 0 || httpCode >= 500) return -2;
+
+  StaticJsonDocument<512> doc;
+  bool parsed = !deserializeJson(doc, resp);
+
+  if (httpCode == 200) {
+    if (parsed && !doc["volume"].isNull()) {
+      int v = doc["volume"].as<int>();
+      return (v > 0) ? v : 0;
+    }
+    return 0;
+  }
+  if (httpCode == 400 && parsed) {
+    const char* reason = doc["reason"] | "";
+    if (strcmp(reason, "insufficient_water") == 0) return -1;
+  }
+  return 0;
+}
+
+int sendOnePending() {
+  String ref, voucher;
+  uint32_t ml = 0;
+  if (!pendingPeek(ref, voucher, ml)) return HTTP_BUSY;
+
+  StaticJsonDocument<320> doc;
+  doc["api_key"]      = macAddr;
+  doc["mac_address"]  = macAddr;
+  doc["volume_litre"] = (double)ml / 1000.0;
+  doc["mode"]         = "VOUCHER";
+  doc["voucher_code"] = voucher;
+  doc["ref"]          = ref;
+  String json;
+  serializeJson(doc, json);
+
+  return httpPostJson("/mesin/refill-logs", json, nullptr, 3000);
+}
+
+bool doPing() {
+  StaticJsonDocument<128> req;
+  req["mac_address"]  = macAddr;
+  req["machine_type"] = MACHINE_TYPE;
+  String body;
+  serializeJson(req, body);
+
+  String resp;
+  int code = httpPostJson("/mesin/ping", body, &resp, 1500);
+  if (code == HTTP_BUSY) return false;
+
+  if (code == 200) {
+    StaticJsonDocument<256> doc;
+    if (!deserializeJson(doc, resp) && doc["maintenance"].is<bool>()) {
+      isMaintenance = doc["maintenance"].as<bool>();
+    }
+  } else {
+    Serial.print("Ping Failed, HTTP Code: ");
+    Serial.println(code);
+  }
+  return true;
+}
+
+bool startPoinSessionApi(const String& uuid) {
+  StaticJsonDocument<192> req;
+  req["mac_address"]      = macAddr;
+  req["identity_barcode"] = uuid;
+  String body;
+  serializeJson(req, body);
+
+  String resp;
+  int code = httpPostJson("/mesin/point/start", body, &resp, 6000);
+  if (code != 200) return false;
+
+  StaticJsonDocument<256> doc;
+  if (deserializeJson(doc, resp)) return false;
+  return doc["success"] | false;
+}
+
+void pollPoinStatusApi() {
+  StaticJsonDocument<128> req;
+  req["mac_address"] = macAddr;
+  String body;
+  serializeJson(req, body);
+
+  String resp;
+  int code = httpPostJson("/mesin/point/status", body, &resp, 1500);
+  if (code == 200) {
+    StaticJsonDocument<256> doc;
+    if (!deserializeJson(doc, resp) && (doc["active"] | false)) {
+      latestSessionPoin = doc["session_points"] | 0;
+    }
+  }
+}
+
+int stopPoinSessionApi() {
+  StaticJsonDocument<128> req;
+  req["mac_address"] = macAddr;
+  String body;
+  serializeJson(req, body);
+  return httpPostJson("/mesin/point/stop", body, nullptr, 3000);
+}
+
+// ============================================================================
+//  TASK JARINGAN (CORE 0)
+// ============================================================================
+void networkTask(void* pv) {
+  bool lastWifi = false;
+  bool pinged = false;
+  unsigned long lastPing = 0, lastWifiRetry = 0, nextLogTry = 0, lastPoinPoll = 0;
+  uint8_t headFails = 0;
+  uint8_t stopFails = 0;
+
+  for (;;) {
+    unsigned long now = millis();
+    bool wifiOk = (WiFi.status() == WL_CONNECTED);
+
+    if (wifiOk != lastWifi) {
+      lastWifi = wifiOk;
+      lastWifiRetry = now;
+      Serial.println(wifiOk ? "Tersambung ke WiFi" : "Tidak tersambung WiFi");
+    }
+
+    if (!wifiOk && now - lastWifiRetry > 15000) {
+      lastWifiRetry = now;
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+
+    if (wifiOk) {
+      if (stopPoinRequested) {
+        int code = stopPoinSessionApi();
+        if (code >= 200 && code < 500) {
+          stopPoinRequested = false;
+          stopFails = 0;
+        } else if (code != HTTP_BUSY) {
+          stopFails++;
+          if (stopFails >= 5) {
+            stopPoinRequested = false;
+            stopFails = 0;
+          }
+        }
+      } else if (pendingCount > 0 && (long)(now - nextLogTry) >= 0) {
+        int code = sendOnePending();
+        if (code >= 200 && code < 300) {
+          pendingDropFirst();
+          headFails = 0;
+          nextLogTry = 0;
+          Serial.println("Log terkirim");
+        } else if (code == HTTP_BUSY) {
+          nextLogTry = now + 1000;
+        } else {
+          headFails++;
+          bool permanent = (code >= 400 && code < 500 && code != 408 && code != 429);
+          Serial.print("Kirim log gagal, kode: ");
+          Serial.println(code);
+          if (permanent && headFails >= 5) {
+            Serial.println("Log ditolak server 5x, dibuang");
+            pendingDropFirst();
+            headFails = 0;
+          }
+          nextLogTry = now + 8000;
+        }
+      } else if (poinSessionActive && now - lastPoinPoll >= 1500) {
+        lastPoinPoll = now;
+        pollPoinStatusApi();
+      } else if (!pinged || now - lastPing >= PING_INTERVAL_MS) {
+        if (doPing()) { pinged = true; lastPing = now; }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+// ============================================================================
+//  ALUR MESIN
+// ============================================================================
+void goHome(const char* screen, uint8_t track, uint16_t durMs) {
+  pumpOff();
+  hitungFlow = false;
+  isPaused = false;
+  setLamp(LAMP_SOLID);
+  activeVoucher = "";
+  state = MENU_AWAL;
+  LcdSerial.println(screen);
+  if (track) forcePlaySuara(track, durMs);
+}
+
+uint32_t finishFill(bool completed) {
+  pumpOff();
+  hitungFlow = false;
+  totalPulses += takePulses();
+  setLamp(LAMP_SOLID);
+
+  uint32_t ml = completed ? (uint32_t)targetMl : pulsesToMl(totalPulses);
+  if (activeVoucher.length() > 0) enqueueLog(activeVoucher, ml);
+  return ml;
+}
+
+void startFilling() {
+  totalPulses = 0;
+  noInterrupts(); pulseCount = 0; interrupts();
+  hitungFlow = true;
+  isPaused = false;
+  lastCalcMs = millis();
+  fillStartMs = lastFlowMs = millis();
+  pumpOn();
+  setLamp(LAMP_BREATH);
+  state = MENGISI;
+  LcdSerial.println("SCREEN:PROSES_PENGISIAN");
+  Serial.println("Konfirmasi");
+  forcePlaySuara(18, 1000);
+}
+
+void processVoucher(String code, bool fromScan) {
+  code.trim();
+  Serial.println(String(fromScan ? "Cek Barcode: " : "Cek Voucher: ") + code);
+  if (fromScan) LcdSerial.println("SCREEN:MEMVALIDASI");
+  forcePlaySuara(5, 1500);
+
+  unsigned long startApi = millis();
+  int v = voucherValid(code) ? checkVoucher(code) : 0;
+
+  while (LcdSerial.available()) LcdSerial.read();
+  lcdBuffer = "";
+  if (fromScan) {
+    while (ScannerSerial.available()) ScannerSerial.read();
+    scannerBuffer = "";
+  }
+
+  while (millis() - startApi < 1500) {
+    processAudioQueue();
+    updateLamp();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  if (v > 0) {
+    targetMl = v;
+    activeVoucher = code;
+    state = TAMPIL_VOUCHER_SUKSES;
+    tampilSuksesStart = millis();
+    LcdSerial.println("SCREEN:VOUCHER_BERHASIL:" + activeVoucher);
+    Serial.println("Voucher Sukses");
+    forcePlaySuara(fromScan ? 11 : 6, 1500);
+  } else if (v == -1) {
+    state = MENU_AWAL;
+    LcdSerial.println("SCREEN:AIR_TIDAK_CUKUP");
+    Serial.println("Air Tidak Cukup");
+  } else if (v == -2) {
+    state = MENU_AWAL;
+    LcdSerial.println(SCREEN_NET_ERROR);
+    Serial.println("Gagal koneksi server");
+    forcePlaySuara(fromScan ? 12 : 7, 1000);
+  } else {
+    state = MENU_AWAL;
+    LcdSerial.println("SCREEN:VOUCHER_GAGAL");
+    Serial.println("Voucher Gagal");
+    forcePlaySuara(fromScan ? 12 : 7, 1000);
+  }
+}
+
+void processPoinScan(String uuid) {
+  uuid.trim();
+  Serial.println("Cek QR User: " + uuid);
+  LcdSerial.println("SCREEN:MEMVALIDASI");
+  forcePlaySuara(5, 1500);
+
+  unsigned long startApi = millis();
+  bool ok = (uuid.length() >= 10) ? startPoinSessionApi(uuid) : false;
+
+  while (LcdSerial.available()) LcdSerial.read();
+  lcdBuffer = "";
+  while (ScannerSerial.available()) ScannerSerial.read();
+  scannerBuffer = "";
+
+  while (millis() - startApi < 1500) {
+    processAudioQueue();
+    updateLamp();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  if (ok) {
+    latestSessionPoin = 0;
+    lastSentPoin = -1;
+    poinSessionActive = true;
+    poinScreenStartMs = millis();
+    state = MODE_POIN_AKTIF;
+    LcdSerial.println("SCREEN:POIN_BERHASIL");
+    Serial.println("Sesi Poin Aktif");
+    forcePlaySuara(11, 1500);
+  } else {
+    poinSessionActive = false;
+    state = MENU_AWAL;
+    LcdSerial.println("SCREEN:POIN_GAGAL");
+    Serial.println("QR User Tidak Valid");
+    forcePlaySuara(12, 1000);
+  }
+}
+
+void handleLcdLine(const String& msg) {
+  if (msg.length() == 0 || msg == "PONG") return;
+  if (isMaintenance) return;
+
+  if (msg == "CMD:PILIH_MENU" && state == MENU_AWAL) {
+    Serial.println("Pilih Menu");
+    forcePlaySuara(2, 500);
+  }
+  else if (msg == "CMD:ENTER_VOUCHER" && state == MENU_AWAL) {
+    Serial.println("Input Voucher");
+    forcePlaySuara(3, 500);
+  }
+  else if (msg == "CMD:ENTER_QRIS" && state == MENU_AWAL) {
+    state = MODE_SCAN_QRIS;
+    scanStartMs = millis();
+    Serial.println("Scan Barcode");
+    forcePlaySuara(8, 1000);
+    while (ScannerSerial.available()) ScannerSerial.read();
+    scannerBuffer = "";
+  }
+  else if (msg == "CMD:ENTER_POIN" && state == MENU_AWAL) {
+    state = MODE_SCAN_POIN;
+    scanStartMs = millis();
+    Serial.println("Scan QR Poin");
+    forcePlaySuara(8, 1000);
+    while (ScannerSerial.available()) ScannerSerial.read();
+    scannerBuffer = "";
+  }
+  else if (msg == "CMD:BATAL" && (state == MENU_AWAL || state == MODE_SCAN_QRIS || state == MODE_SCAN_POIN || state == MENUNGGU_BOTOL)) {
+    Serial.println("Batal");
+    goHome("SCREEN:MENU_UTAMA", 2, 500);
+  }
+  else if (msg == "CMD:TIMEOUT_MENU" && (state == MENU_AWAL || state == MODE_SCAN_QRIS || state == MODE_SCAN_POIN)) {
+    Serial.println("Timeout Menu");
+    goHome("SCREEN:MULAI", 1, 1000);
+  }
+  else if ((msg == "CMD:SELESAI_POIN" || msg == "CMD:SELESAI_TERIMA_KASIH") && state == MODE_POIN_AKTIF) {
+    poinSessionActive = false;
+    stopPoinRequested = true;
+    state = MENU_AWAL;
+    Serial.println("Sesi Poin Selesai");
+  }
+  else if (msg.startsWith("VOUCHER:") && state == MENU_AWAL) {
+    processVoucher(msg.substring(8), false);
+  }
+  else if (msg == "CMD:KONFIRMASI" && state == MENUNGGU_BOTOL) {
+    if (bottleStable()) startFilling();
+  }
+}
+
+void readLcd() {
+  if (lcdBuffer.length() > 0 && millis() - lastLcdCharMs > 200) lcdBuffer = "";
+
+  while (LcdSerial.available() > 0) {
+    char c = LcdSerial.read();
+    lastLcdCharMs = millis();
+    if (c == '\n') {
+      lcdBuffer.trim();
+      String msg = lcdBuffer;
+      lcdBuffer = "";
+      handleLcdLine(msg);
+    } else if (c != '\r') {
+      lcdBuffer += c;
+      if (lcdBuffer.length() > 256) lcdBuffer = "";
+    }
+  }
+}
+
+void readScanner() {
+  if (state != MODE_SCAN_QRIS && state != MODE_SCAN_POIN) {
+    while (ScannerSerial.available()) ScannerSerial.read();
+    scannerBuffer = "";
+    return;
+  }
+
+  bool ready = false;
+  while (ScannerSerial.available() > 0) {
+    char c = ScannerSerial.read();
+    lastScannerCharMs = millis();
+    if (c == '\n' || c == '\r') {
+      if (scannerBuffer.length() > 0) ready = true;
+    } else {
+      scannerBuffer += c;
+      if (scannerBuffer.length() > 64) scannerBuffer = "";
+    }
+  }
+  if (scannerBuffer.length() > 0 && millis() - lastScannerCharMs > 50) ready = true;
+  if (!ready) return;
+
+  scannerBuffer.trim();
+  String raw = scannerBuffer;
+  scannerBuffer = "";
+
+  if (state == MODE_SCAN_QRIS) {
+    String cleanCode = "";
+    for (size_t i = 0; i < raw.length(); i++) {
+      if (isDigit(raw[i])) cleanCode += raw[i];
+    }
+    if (cleanCode.length() > 0) processVoucher(cleanCode, true);
+  } else if (state == MODE_SCAN_POIN) {
+    String cleanUuid = "";
+    for (size_t i = 0; i < raw.length(); i++) {
+      char ch = raw[i];
+      if (isAlphaNumeric(ch) || ch == '-' || ch == '_') cleanUuid += ch;
+    }
+    if (cleanUuid.length() > 0) processPoinScan(cleanUuid);
+  }
+}
+
+void sendCountdown(unsigned long elapsed) {
+  int remain = COUNTDOWN_SEC - (int)(elapsed / 1000);
+  if (remain != lastRemaining && remain >= 0) {
+    lastRemaining = remain;
+    LcdSerial.println("TIMEOUT:" + String(remain));
+  }
+}
+
+void handleWaitBottle() {
+  static unsigned long lastUi = 0;
+
+  if (millis() - lastUi > 300) {
+    lastUi = millis();
+    bool cur = bottleStable();
+    if (cur != lastBottleUIState) {
+      lastBottleUIState = cur;
+      LcdSerial.println("SENSOR_BOTOL:" + String(cur ? 1 : 0));
+      if (cur) { Serial.println("Botol Terdeteksi"); forcePlaySuara(16, 1000); }
+      else     { Serial.println("Botol Diangkat");   forcePlaySuara(14, 1000); }
+
+      waitingBottleStart = millis();
+      lastRemaining = COUNTDOWN_SEC;
+      LcdSerial.println("TIMEOUT:" + String(COUNTDOWN_SEC));
+    }
+  }
+
+  unsigned long elapsed = millis() - waitingBottleStart;
+  sendCountdown(elapsed);
+
+  if (elapsed >= (unsigned long)COUNTDOWN_SEC * 1000UL) {
+    Serial.println("Timeout Menu");
+    goHome("SCREEN:MULAI", 1, 1000);
+  }
+}
+
+void handleFilling() {
+  unsigned long now = millis();
+
+  if (!isPaused && bottleGone()) {
+    pumpOff();
+    hitungFlow = false;
+    totalPulses += takePulses();
+    isPaused = true;
+    pauseStart = now;
+    lastRemaining = COUNTDOWN_SEC;
+    setLamp(LAMP_BLINK);
+    LcdSerial.println("SENSOR_BOTOL:0");
+    Serial.println("Jeda Pengisian");
+    forcePlaySuara(14, 1000);
+  }
+  else if (isPaused && bottleReady()) {
+    fillStartMs += (now - pauseStart);
+    lastFlowMs = now;
+    noInterrupts(); pulseCount = 0; interrupts();
+    hitungFlow = true;
+    pumpOn();
+    isPaused = false;
+    lastCalcMs = now;
+    setLamp(LAMP_BREATH);
+    LcdSerial.println("SENSOR_BOTOL:1");
+    Serial.println("Lanjut Pengisian");
+    forcePlaySuara(18, 1000);
+  }
+
+  if (isPaused) {
+    unsigned long elapsed = now - pauseStart;
+    sendCountdown(elapsed);
+    if (elapsed >= (unsigned long)COUNTDOWN_SEC * 1000UL) {
+      finishFill(false);
+      Serial.println("Timeout Pengisian");
+      goHome("SCREEN:MULAI", 1, 1000);
+    }
+    return;
+  }
+
+  if (now - lastCalcMs < 250) return;
+  lastCalcMs = now;
+
+  unsigned long p = takePulses();
+  totalPulses += p;
+  if (p > 0) lastFlowMs = now;
+
+  uint32_t ml = pulsesToMl(totalPulses);
+  uint32_t shown = (ml > (uint32_t)targetMl) ? (uint32_t)targetMl : ml;
+  LcdSerial.println("PROGRESS:" + String(shown) + ":" + String(targetMl));
+
+  if ((int)ml + STOP_EARLY_ML >= targetMl) {
+    finishFill(true);
+    LcdSerial.println("SCREEN:SELESAI_VERIFIKASI");
+    Serial.println("Pengisian Selesai");
+    forcePlaySuara(19, 2000);
+    waitService(8000);
+    goHome("SCREEN:MULAI", 1, 1000);
+    return;
+  }
+
+  if (now - lastFlowMs > NO_FLOW_TIMEOUT_MS || now - fillStartMs > MAX_FILL_MS) {
+    Serial.println(now - lastFlowMs > NO_FLOW_TIMEOUT_MS ? "FAULT: tidak ada aliran" : "FAULT: waktu isi terlalu lama");
+    finishFill(false);
+    goHome(SCREEN_FILL_ERROR, 1, 1000);
+  }
+}
+
+void handleMaintenanceChange() {
+  bool m = isMaintenance;
+  if (m == lastMaintenanceState) return;
+  lastMaintenanceState = m;
+
+  if (m) {
+    if (state == MENGISI) finishFill(false);
+    if (state == MODE_POIN_AKTIF) {
+      poinSessionActive = false;
+      stopPoinRequested = true;
+    }
+    goHome("SCREEN:SECRET_PIN", 0, 0);
+    Serial.println("Mode Maintenance ON");
+  } else {
+    goHome("SCREEN:MULAI", 1, 1000);
+    Serial.println("Mode Maintenance OFF");
+  }
+}
+
+// ============================================================================
+//  SETUP
+// ============================================================================
+void setup() {
+#if PUMP_OFF == HIGH
+  pinMode(RELAY_PIN, INPUT_PULLUP);
+#else
+  pinMode(RELAY_PIN, INPUT_PULLDOWN);
+#endif
+  pinMode(RELAY_PIN, OUTPUT);
+  pumpOff();
+
+  pinMode(LAMP_PIN, OUTPUT);
+  analogWrite(LAMP_PIN, 255);
+
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n== AquaHub Refill boot ==");
+
+  LcdSerial.setRxBufferSize(1024);
+  LcdSerial.begin(115200, SERIAL_8N1, LCD_RX, LCD_TX);
+  LcdSerial.setTimeout(15);
+  ScannerSerial.setRxBufferSize(512);
+  ScannerSerial.begin(9600, SERIAL_8N1, SCANNER_RX, SCANNER_TX);
+  ScannerSerial.setTimeout(15);
+
+#if DF_TX_ONLY
+  DFSerial.begin(9600, SWSERIAL_8N1, -1, DFPLAYER_TX, false);
+#else
+  DFSerial.begin(9600, SWSERIAL_8N1, DFPLAYER_RX, DFPLAYER_TX, false);
+#endif
+  isVoiceReady = myDFPlayer.begin(DFSerial, false, false);
+  if (isVoiceReady) myDFPlayer.volume(DF_VOLUME);
+
+  pinMode(TRIG_PIN_1, OUTPUT); pinMode(ECHO_PIN_1, INPUT);
+  pinMode(TRIG_PIN_2, OUTPUT); pinMode(ECHO_PIN_2, INPUT);
+  pinMode(FLOW_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), flowISR, RISING);
+
+  httpMutex = xSemaphoreCreateMutex();
+  pendMutex = xSemaphoreCreateMutex();
+  pendingInit();
+  if (pendingCount > 0) Serial.println("Log pending dari sesi sebelumnya: " + String(pendingCount));
+
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  macAddr = WiFi.macAddress();
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 20) { delay(500); tries++; }
+  if (WiFi.status() == WL_CONNECTED) Serial.println("WiFi OK: " + WiFi.localIP().toString());
+  else Serial.println("WiFi belum tersambung, lanjut (akan dicoba ulang)");
+
+  xTaskCreatePinnedToCore(networkTask, "NetTask", 12288, NULL, 1, NULL, 0);
+
+  if (isVoiceReady) myDFPlayer.volume(DF_VOLUME);
+  LcdSerial.println("SCREEN:MULAI");
+  forcePlaySuara(1, 1000);
+}
+
+// ============================================================================
+//  LOOP (CORE 1)
+// ============================================================================
+void loop() {
+  if (state == MENUNGGU_BOTOL || state == MENGISI) sampleBottleSensors();
+
+  processAudioQueue();
+  updateLamp();
+  handleMaintenanceChange();
+
+  static unsigned long lastPingLcd = 0;
+  if (millis() - lastPingLcd > 4000) {
+    lastPingLcd = millis();
+    LcdSerial.println("PING");
+  }
+
+  readLcd();
+  readScanner();
+
+  switch (state) {
+    case MENU_AWAL:
+      break;
+
+    case MODE_SCAN_QRIS:
+    case MODE_SCAN_POIN:
+      if (millis() - scanStartMs > SCAN_FAILSAFE_MS) {
+        Serial.println("Scan failsafe timeout");
+        goHome("SCREEN:MULAI", 1, 1000);
+      }
+      break;
+
+    case MODE_POIN_AKTIF:
+      if (millis() - poinScreenStartMs >= 3200 && latestSessionPoin != lastSentPoin) {
+        lastSentPoin = latestSessionPoin;
+        LcdSerial.println("POIN:" + String(lastSentPoin));
+      }
+      break;
+
+    case TAMPIL_VOUCHER_SUKSES:
+      if (millis() - tampilSuksesStart >= 3000) {
+        state = MENUNGGU_BOTOL;
+        waitingBottleStart = millis();
+        lastRemaining = COUNTDOWN_SEC;
+        lastBottleUIState = false;
+        resetBottleSensor();
+        LcdSerial.println("SCREEN:PERINTAH_BOTOL:" + String(targetMl));
+      }
+      break;
+
+    case MENUNGGU_BOTOL:
+      handleWaitBottle();
+      break;
+
+    case MENGISI:
+      handleFilling();
+      break;
+  }
+}

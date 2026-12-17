@@ -1,0 +1,832 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <TAMC_GT911.h>
+#include <Arduino_GFX_Library.h>
+#include <Adafruit_GFX.h> 
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSans12pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h> 
+
+// =========================================================================
+// DEFINISI PIN TOUCHSCREEN KAPASITIF (GT911) ESP32-S3 4.3" SUNTON
+// =========================================================================
+#define TOUCH_SDA  19
+#define TOUCH_SCL  20
+#define TOUCH_INT -1 
+#define TOUCH_RST  38
+
+#define TOUCH_WIDTH  480
+#define TOUCH_HEIGHT 272
+
+TAMC_GT911 ts = TAMC_GT911(TOUCH_SDA, TOUCH_SCL, TOUCH_INT, TOUCH_RST, max(TOUCH_WIDTH, TOUCH_HEIGHT), min(TOUCH_WIDTH, TOUCH_HEIGHT));
+
+#define TOUCH_SWAP_XY   false  
+#define TOUCH_INVERT_X  true   
+#define TOUCH_INVERT_Y  true   
+
+// =========================================================================
+// DEFINISI WARNA PALET WEB FE
+// =========================================================================
+#define COLOR_BG         0xFFFF  
+#define COLOR_BORDER     0xCE79  
+#define COLOR_TEXT_DARK  0x3186  
+#define COLOR_TEXT_MUTED 0x7BEF 
+#define COLOR_BTN_GRAY   0xE73C  
+#define COLOR_PRIMARY    0x333F  
+#define COLOR_SUCCESS    0x05E5  
+#define COLOR_SUC_BG     0xAF55
+
+// =========================================================================
+// KONFIGURASI LAYAR RGB PANEL SUNTON
+// =========================================================================
+#define GFX_BL 2 
+Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
+    40, 41, 39, 42, 45, 48, 47, 21, 14, 5, 6, 7, 15, 16, 4, 8, 3, 46, 9, 1,
+    0, 8, 4, 43, 0, 8, 4, 12, 1, 16000000);
+Arduino_RGB_Display *gfx = new Arduino_RGB_Display(480, 272, rgbpanel, 0, true);
+
+// =========================================================================
+// STATE MACHINE LOGIC
+// =========================================================================
+enum ScreenState { 
+  LOADING, 
+  SCREEN_MULAI, 
+  MENU_UTAMA, 
+  INPUT_KODE_VOUCHER, 
+  MEMVALIDASI, 
+  VOUCHER_BERHASIL, 
+  PERINTAH_BOTOL,
+  PROSES_PENGISIAN, 
+  LOG_ERROR, 
+  SELESAI_VERIFIKASI, 
+  SECRET_PIN, 
+  REFILL_SUKSES, 
+  SCAN_QRIS, 
+  VOUCHER_GAGAL, 
+  AIR_TIDAK_CUKUP,
+  SCAN_POIN,
+  POIN_BERHASIL,
+  POIN_GAGAL,
+  POIN_AKTIF,
+  TERIMA_KASIH,
+  MESIN_OFFLINE
+};
+
+ScreenState currentScreen = LOADING;
+ScreenState lastScreen = LOADING; 
+
+int loadingProgress = 0; 
+int volumeProgress = 0; 
+int targetVolume = 500;
+int currentPoin = 0;
+
+unsigned long previousMillis = 0; 
+unsigned long stateTimeoutMillis = 0;
+bool timeoutConfigured = false;
+String voucherCode = "";
+String secretPin = "";
+
+bool isBottleDetected = false; 
+bool isSystemOffline = false;
+bool isSystemMaintenance = false;
+
+unsigned long lastTouchTime = 0;
+bool touchDebounced = false;
+int remainingTimeout = 35; 
+unsigned long ignoreMenuUtamaUntil = 0;
+
+void handleMainBoardSerial();
+void processSerialCommand(String msg);
+void handleTouchInput();
+void updateScreenLogic();
+void printDisplay();
+void drawVoucherCodeDisplay();
+void drawTimerText();
+void drawPoinValue();
+
+void printCenter(int y, const String &s, const GFXfont *f, uint16_t color) {
+  gfx->setFont(f);
+  gfx->setTextColor(color);
+  int16_t x1, y1;
+  uint16_t w, h;
+  gfx->getTextBounds(s, 0, y, &x1, &y1, &w, &h);
+  int x = (480 - w) / 2;
+  if (x < 0) x = 0;
+  gfx->setCursor(x, y); gfx->print(s);
+}
+
+void printCenterBox(int boxX, int boxY, int boxW, int boxH, const String &s, const GFXfont *f, uint16_t color) {
+  gfx->setFont(f);
+  gfx->setTextColor(color);
+  int16_t x1, y1; uint16_t w, h;
+  gfx->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  int x = boxX + (boxW - w) / 2;
+  int y = boxY + (boxH - h) / 2 - y1; 
+  gfx->setCursor(x, y); gfx->print(s);
+}
+
+void drawWebHeader() {
+  gfx->fillScreen(COLOR_BG);
+  gfx->fillRect(0, 0, 480, 55, COLOR_PRIMARY); 
+  gfx->setFont(&FreeSansBold12pt7b); 
+  gfx->setTextColor(0xFFFF);
+  
+  gfx->setCursor(20, 36); 
+  gfx->print("Water"); 
+  gfx->setCursor(gfx->getCursorX() + 3, 36); 
+  gfx->print("Charger");
+}
+
+void drawTimerText() {
+  if (currentScreen == PERINTAH_BOTOL || (currentScreen == PROSES_PENGISIAN && !isBottleDetected)) {
+    gfx->fillRect(0, 240, 480, 32, COLOR_BG);
+    if (remainingTimeout <= 30) {
+      String timeText = "Batal otomatis dalam: " + String(remainingTimeout) + " detik";
+      printCenter(260, timeText, &FreeSansBold9pt7b, 0xF800);
+    }
+  }
+}
+
+void drawPoinValue() {
+  gfx->fillRect(40, 95, 400, 60, COLOR_BG);
+  String poinText = String(currentPoin) + " POIN";
+  printCenter(138, poinText, &FreeSansBold12pt7b, COLOR_PRIMARY);
+}
+
+// =========================================================================
+// SETUP
+// =========================================================================
+void setup() {
+  delay(500); 
+  
+  Serial.begin(115200); 
+  Serial.setTimeout(10);
+  
+  #ifdef GFX_BL
+    pinMode(GFX_BL, OUTPUT); digitalWrite(GFX_BL, HIGH);
+  #endif
+
+  if (!gfx->begin()) Serial.println("Error: LCD gagal!");
+  
+  Wire.begin(TOUCH_SDA, TOUCH_SCL);
+  Wire.setClock(100000);
+  ts.begin();
+  
+  printDisplay();
+}
+
+void loop() {
+  handleMainBoardSerial();
+  handleTouchInput(); 
+  updateScreenLogic();
+  
+  if (currentScreen != lastScreen) {
+    lastScreen = currentScreen;
+    printDisplay();
+  }
+}
+
+// =========================================================================
+// INTERFACES KEYBOARD TOUCH MANAGEMENT
+// =========================================================================
+void handleTouchInput() {
+  ts.read();
+  
+  if (ts.isTouched && ts.touches > 0) {
+    if (millis() - lastTouchTime > 2000) {
+      touchDebounced = false;
+    }
+
+    lastTouchTime = millis();
+    if (touchDebounced) return; 
+    touchDebounced = true; 
+
+    int x = ts.points[0].x;
+    int y = ts.points[0].y;
+    
+    if (TOUCH_SWAP_XY) { int temp = x; x = y; y = temp; }
+    if (TOUCH_INVERT_X) x = TOUCH_WIDTH - x;
+    if (TOUCH_INVERT_Y) y = TOUCH_HEIGHT - y;
+
+    if (x < 0 || x > TOUCH_WIDTH || y < 0 || y > TOUCH_HEIGHT) {
+      touchDebounced = false;
+      return;
+    }
+
+    // Kunci layar sepenuhnya saat Maintenance atau Mesin Offline
+    if (currentScreen == SECRET_PIN || currentScreen == MESIN_OFFLINE) {
+      return;
+    }
+
+    if (currentScreen == SCREEN_MULAI) {
+      if (x >= 140 && x <= 340 && y >= 145 && y <= 195) {
+        currentScreen = MENU_UTAMA;
+        Serial.println("CMD:PILIH_MENU"); 
+      }
+    }
+    else if (currentScreen == MENU_UTAMA) {
+      if (x >= 40 && x <= 220 && y >= 115 && y <= 167) { 
+        voucherCode = "";
+        currentScreen = INPUT_KODE_VOUCHER;
+        Serial.println("CMD:ENTER_VOUCHER"); 
+      } 
+      else if (x >= 260 && x <= 440 && y >= 115 && y <= 167) { 
+        currentScreen = SCAN_QRIS;
+        Serial.println("CMD:ENTER_QRIS"); 
+      }
+      else if (x >= 150 && x <= 330 && y >= 182 && y <= 234) {
+        currentPoin = 0;
+        currentScreen = SCAN_POIN;
+        Serial.println("CMD:ENTER_POIN");
+      }
+    }
+    else if (currentScreen == INPUT_KODE_VOUCHER) {
+      if (x >= 20 && x <= 120 && y >= 190 && y <= 235) { 
+        voucherCode = "";
+        currentScreen = MENU_UTAMA;
+        Serial.println("CMD:BATAL");
+      } 
+      else if (x >= 140 && x <= 240 && y >= 190 && y <= 235) { 
+        if (voucherCode.length() > 0) {
+          Serial.println("VOUCHER:" + voucherCode);
+          timeoutConfigured = false;
+          currentScreen = MEMVALIDASI;
+        }
+      }
+      
+      for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 3; c++) {
+          int bx = 265 + c * 70;
+          int by = 85 + r * 44; 
+          
+          if (x >= bx && x <= (bx + 60) && y >= by && y <= (by + 40)) {
+            char gridKeys[4][3] = {
+              {'1', '2', '3'},
+              {'4', '5', '6'},
+              {'7', '8', '9'},
+              {'C', '0', 'D'} 
+            };
+            char key = gridKeys[r][c];
+            
+            if (key >= '0' && key <= '9') {
+              if (voucherCode.length() < 6) {
+                voucherCode += key;
+                drawVoucherCodeDisplay(); 
+              }
+            } else if (key == 'C') {
+              voucherCode = "";
+              drawVoucherCodeDisplay();
+            } else if (key == 'D') {
+              if (voucherCode.length() > 0) {
+                voucherCode.remove(voucherCode.length() - 1);
+                drawVoucherCodeDisplay();
+              }
+            }
+          }
+        }
+      }
+    }
+    else if (currentScreen == PERINTAH_BOTOL) {
+      if (isBottleDetected && x >= 140 && x <= 340 && y >= 185 && y <= 235) {
+        Serial.println("CMD:KONFIRMASI");
+        currentScreen = PROSES_PENGISIAN;
+      }
+    }
+    else if (currentScreen == SCAN_QRIS) {
+      if (x >= 190 && x <= 290 && y >= 170 && y <= 215) { 
+        timeoutConfigured = false;
+        currentScreen = MENU_UTAMA;
+        Serial.println("CMD:BATAL"); 
+      }
+    }
+    else if (currentScreen == SCAN_POIN) {
+      if (x >= 190 && x <= 290 && y >= 170 && y <= 215) { 
+        timeoutConfigured = false;
+        currentScreen = MENU_UTAMA;
+        Serial.println("CMD:BATAL"); 
+      }
+    }
+    else if (currentScreen == POIN_AKTIF) {
+      if (x >= 150 && x <= 330 && y >= 175 && y <= 225) {
+        timeoutConfigured = false;
+        currentScreen = TERIMA_KASIH;
+        Serial.println("CMD:SELESAI_POIN");
+      }
+    }
+  } 
+  else {
+    if (millis() - lastTouchTime > 150) {
+      touchDebounced = false;
+    }
+  }
+}
+
+void drawVoucherCodeDisplay() {
+  gfx->fillRect(22, 122, 216, 41, COLOR_BG);
+  if (voucherCode.length() == 0) {
+    printCenterBox(20, 120, 220, 45, "Ketik kode...", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+  } else {
+    printCenterBox(20, 120, 220, 45, voucherCode, &FreeSans12pt7b, COLOR_TEXT_DARK);
+  }
+}
+
+// =========================================================================
+// RECEIVE SCREEN COMMANDS FROM ESP32 UTAMA
+// =========================================================================
+String serialBuffer = "";
+unsigned long lastMainBoardSerialMs = 0;
+
+void handleMainBoardSerial() {
+  if (serialBuffer.length() > 0 && (millis() - lastMainBoardSerialMs > 200)) {
+    serialBuffer = "";
+  }
+
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    lastMainBoardSerialMs = millis();
+    
+    if (c == '\n') {
+      processSerialCommand(serialBuffer);
+      serialBuffer = "";
+    } else if (c != '\r') {
+      serialBuffer += c;
+      if (serialBuffer.length() > 256) serialBuffer = "";
+    }
+  }
+}
+
+void processSerialCommand(String msg) {
+  msg.trim();
+  
+  if (msg == "SCREEN:OFFLINE") {
+    isSystemOffline = true;
+    timeoutConfigured = false;
+    currentScreen = MESIN_OFFLINE;
+  }
+  else if (msg == "SCREEN:MENU_UTAMA") {
+    isSystemOffline = false;
+    if (millis() > ignoreMenuUtamaUntil) {
+      currentScreen = MENU_UTAMA;
+    }
+  }
+  else if (msg == "SCREEN:MULAI") {
+    isSystemOffline = false;
+    isSystemMaintenance = false;
+    timeoutConfigured = false;
+    if (currentScreen != LOADING) {
+      currentScreen = SCREEN_MULAI;
+    }
+  }
+  else if (msg == "SCREEN:MEMVALIDASI") {
+    timeoutConfigured = false;
+    currentScreen = MEMVALIDASI;
+  }
+  else if (msg == "SCREEN:SECRET_PIN") {
+    isSystemMaintenance = true;
+    timeoutConfigured = false;
+    currentScreen = SECRET_PIN;
+  }
+  else if (msg.startsWith("SCREEN:VOUCHER_BERHASIL:")) {
+    voucherCode = msg.substring(24);
+    timeoutConfigured = false;
+    currentScreen = VOUCHER_BERHASIL;
+  }
+  else if (msg.startsWith("SCREEN:PERINTAH_BOTOL:")) {
+    String volStr = msg.substring(22);
+    targetVolume = volStr.toInt();
+    remainingTimeout = 35; 
+    currentScreen = PERINTAH_BOTOL;
+  } 
+  else if (msg == "SCREEN:PROSES_PENGISIAN") {
+    currentScreen = PROSES_PENGISIAN;
+  } 
+  else if (msg == "SCREEN:VOUCHER_GAGAL") {
+    timeoutConfigured = false;
+    currentScreen = VOUCHER_GAGAL; 
+  }
+  else if (msg == "SCREEN:AIR_TIDAK_CUKUP") {
+    timeoutConfigured = false;
+    currentScreen = AIR_TIDAK_CUKUP; 
+  }
+  else if (msg == "SCREEN:SELESAI_VERIFIKASI") {
+    timeoutConfigured = false;
+    currentScreen = SELESAI_VERIFIKASI;
+  } 
+  else if (msg == "SCREEN:LOG_ERROR") {
+    currentScreen = LOG_ERROR;
+  }
+  else if (msg == "SCREEN:REFILL_SUKSES") {
+    currentScreen = REFILL_SUKSES;
+  }
+  else if (msg == "SCREEN:POIN_BERHASIL") {
+    timeoutConfigured = false;
+    currentPoin = 0;
+    currentScreen = POIN_BERHASIL;
+  }
+  else if (msg == "SCREEN:POIN_GAGAL") {
+    timeoutConfigured = false;
+    currentPoin = 0;
+    currentScreen = POIN_GAGAL;
+  }
+  else if (msg == "SCREEN:POIN_AKTIF") {
+    timeoutConfigured = false;
+    currentScreen = POIN_AKTIF;
+  }
+  else if (msg.startsWith("POIN:")) {
+    int newPoin = msg.substring(5).toInt();
+    if (newPoin != currentPoin) {
+      currentPoin = newPoin;
+      if (currentScreen == POIN_AKTIF) {
+        drawPoinValue();
+      }
+    }
+  }
+  else if (msg.startsWith("TIMEOUT:")) {
+    int newVal = msg.substring(8).toInt();
+    if (newVal != remainingTimeout) {
+      remainingTimeout = newVal;
+      drawTimerText();
+    }
+  }
+  else if (msg.startsWith("PROGRESS:")) {
+    int idx = msg.indexOf(':', 9);
+    if (idx != -1) {
+      String currStr = msg.substring(9, idx);
+      String targetStr = msg.substring(idx + 1);
+      volumeProgress = currStr.toInt();
+      targetVolume = targetStr.toInt();
+      if (currentScreen == PROSES_PENGISIAN) {
+        gfx->fillRect(60, 150, 360, 45, COLOR_BG);
+        String progressText = String(volumeProgress) + " / " + String(targetVolume) + " ML";
+        printCenter(180, progressText, &FreeSans12pt7b, COLOR_TEXT_DARK);
+      }
+    }
+  }
+  else if (msg.startsWith("SENSOR_BOTOL:")) {
+    int val = msg.substring(13).toInt();
+    bool newState = (val == 1);
+    
+    if (newState != isBottleDetected) {
+      isBottleDetected = newState;
+      if (!isBottleDetected) remainingTimeout = 35; 
+      
+      if (currentScreen == PERINTAH_BOTOL || currentScreen == PROSES_PENGISIAN) {
+        printDisplay();
+      }
+    }
+  }
+}
+
+// =========================================================================
+// TIMING LOGIC 
+// =========================================================================
+void updateScreenLogic() {
+  unsigned long currentMillis = millis();
+  switch (currentScreen) {
+    case LOADING:
+      if (currentMillis - previousMillis >= 80) {
+        previousMillis = currentMillis;
+        loadingProgress += 5;
+        gfx->drawRect(140, 180, 200, 15, COLOR_BORDER);
+        int barWidth = map(loadingProgress, 0, 100, 0, 194);
+        gfx->fillRect(143, 183, barWidth, 9, COLOR_PRIMARY); 
+        if (loadingProgress >= 100) { 
+          loadingProgress = 0; 
+          if (isSystemOffline) {
+            currentScreen = MESIN_OFFLINE;
+          } else if (isSystemMaintenance) {
+            currentScreen = SECRET_PIN;
+          } else {
+            currentScreen = SCREEN_MULAI;
+          }
+        }
+      }
+      break;
+
+    case MEMVALIDASI:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 8000) { 
+        timeoutConfigured = false;
+        voucherCode = ""; 
+        currentScreen = SCREEN_MULAI; 
+        Serial.println("CMD:TIMEOUT_MENU");
+      }
+      break;
+
+    case VOUCHER_GAGAL:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 5000) { 
+        timeoutConfigured = false;
+        voucherCode = "";
+        currentScreen = SCREEN_MULAI; 
+        Serial.println("CMD:TIMEOUT_MENU");
+      }
+      break;
+
+    case AIR_TIDAK_CUKUP:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 5000) { 
+        timeoutConfigured = false;
+        voucherCode = "";
+        currentScreen = SCREEN_MULAI; 
+        Serial.println("CMD:TIMEOUT_MENU");
+      }
+      break;
+
+    case POIN_BERHASIL:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 3000) {
+        timeoutConfigured = false;
+        currentPoin = 0;
+        currentScreen = POIN_AKTIF;
+      }
+      break;
+
+    case POIN_GAGAL:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 3000) {
+        timeoutConfigured = false;
+        currentPoin = 0;
+        currentScreen = SCREEN_MULAI;
+        Serial.println("CMD:TIMEOUT_MENU");
+      }
+      break;
+
+    case TERIMA_KASIH:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 3000) {
+        timeoutConfigured = false;
+        currentPoin = 0;
+        currentScreen = SCREEN_MULAI;
+        Serial.println("CMD:SELESAI_TERIMA_KASIH");
+      }
+      break;
+
+    case SELESAI_VERIFIKASI:
+    case REFILL_SUKSES:
+      if (!timeoutConfigured) { stateTimeoutMillis = currentMillis; timeoutConfigured = true; }
+      if (currentMillis - stateTimeoutMillis >= 5000) {
+        timeoutConfigured = false;
+        volumeProgress = 0; voucherCode = ""; secretPin = ""; 
+        currentScreen = SCREEN_MULAI; 
+      }
+      break;
+
+    case MENU_UTAMA:
+    case INPUT_KODE_VOUCHER:
+    case SCAN_QRIS:
+    case SCAN_POIN:
+      if (currentMillis - lastTouchTime >= 30000) {
+        voucherCode = "";
+        currentScreen = SCREEN_MULAI;
+        ignoreMenuUtamaUntil = currentMillis + 1000;
+        Serial.println("CMD:TIMEOUT_MENU");
+      }
+      timeoutConfigured = false;
+      break;
+
+    default: 
+      // POIN_AKTIF, MESIN_OFFLINE, SECRET_PIN standby tanpa auto-timeout
+      timeoutConfigured = false;
+      break;
+  }
+}
+
+// =========================================================================
+// RENDER INTERFACE GRAFIS
+// =========================================================================
+void printDisplay() {
+  switch (currentScreen) {
+    case LOADING:
+      gfx->fillScreen(COLOR_BG);
+      printCenter(115, "WATER CHARGER", &FreeSans12pt7b, COLOR_TEXT_DARK);
+      printCenter(155, "MEMULAI SISTEM...", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      break;
+
+    case SCREEN_MULAI:
+      gfx->fillScreen(COLOR_BG);
+      printCenter(115, "WATER CHARGER", &FreeSans12pt7b, COLOR_TEXT_DARK);
+      gfx->fillRoundRect(140, 145, 200, 50, 8, COLOR_PRIMARY);
+      printCenterBox(140, 145, 200, 50, "MULAI", &FreeSansBold12pt7b, 0xFFFF);
+      break;
+
+    case MENU_UTAMA:
+      drawWebHeader();
+      // Dinaikkan sedikit ke atas agar layout tombol rapi
+      printCenter(92, "SILAHKAN PILIH MENU TRANSAKSI", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      
+      // Tombol Voucher (Kiri)
+      gfx->fillRoundRect(40, 115, 180, 52, 8, COLOR_PRIMARY); 
+      printCenterBox(40, 115, 180, 52, "Voucher", &FreeSansBold9pt7b, 0xFFFF);
+      
+      // Tombol Barcode (Kanan)
+      gfx->fillRoundRect(260, 115, 180, 52, 8, COLOR_PRIMARY);
+      printCenterBox(260, 115, 180, 52, "Barcode", &FreeSansBold9pt7b, 0xFFFF);
+
+      // Tombol Poin (Tengah bawah Voucher & Barcode)
+      gfx->fillRoundRect(150, 182, 180, 52, 8, COLOR_PRIMARY);
+      printCenterBox(150, 182, 180, 52, "Poin", &FreeSansBold9pt7b, 0xFFFF);
+      break;
+
+    case INPUT_KODE_VOUCHER: { 
+      drawWebHeader();
+      
+      gfx->setFont(&FreeSansBold9pt7b);
+      gfx->setTextColor(COLOR_TEXT_DARK);
+      gfx->setCursor(20, 105); gfx->print("MASUKKAN VOUCHER:");
+      gfx->drawRoundRect(20, 120, 220, 45, 8, COLOR_PRIMARY);
+      drawVoucherCodeDisplay(); 
+      
+      gfx->fillRoundRect(20, 190, 100, 45, 8, COLOR_BTN_GRAY);
+      printCenterBox(20, 190, 100, 45, "Batal", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      gfx->fillRoundRect(140, 190, 100, 45, 8, COLOR_PRIMARY);
+      printCenterBox(140, 190, 100, 45, "SUBMIT", &FreeSansBold9pt7b, 0xFFFF);
+      
+      char gridKeys[4][3] = {
+        {'1', '2', '3'},
+        {'4', '5', '6'},
+        {'7', '8', '9'},
+        {'C', '0', 'D'}
+      };
+      for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 3; c++) {
+          int bx = 265 + c * 70;
+          int by = 85 + r * 44;
+          
+          uint16_t btnColor = COLOR_PRIMARY;
+          uint16_t txtColor = 0xFFFF;
+          String labelText = String(gridKeys[r][c]);
+          if (gridKeys[r][c] == 'C') { 
+            btnColor = COLOR_BTN_GRAY; txtColor = COLOR_TEXT_DARK; labelText = "C";
+          } else if (gridKeys[r][c] == 'D') { 
+            btnColor = COLOR_BTN_GRAY; txtColor = COLOR_TEXT_DARK; labelText = "<-"; 
+          }
+
+          gfx->fillRoundRect(bx, by, 60, 40, 6, btnColor);
+          printCenterBox(bx, by, 60, 40, labelText, &FreeSansBold9pt7b, txtColor);
+        }
+      }
+      break;
+    } 
+
+    case MEMVALIDASI:
+      drawWebHeader();
+      printCenter(140, "Memvalidasi Kode...", &FreeSansBold12pt7b, COLOR_TEXT_DARK);
+      printCenter(180, "Mohon tunggu sebentar", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      break;
+
+    case SCAN_QRIS:
+      drawWebHeader();
+      printCenter(110, "SILAHKAN TUNJUKKAN", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      printCenter(135, "BARCODE YANG ADA DI HP", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      
+      gfx->fillRoundRect(190, 170, 100, 45, 8, COLOR_BTN_GRAY);
+      printCenterBox(190, 170, 100, 45, "Batal", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      break;
+
+    case SCAN_POIN:
+      drawWebHeader();
+      printCenter(108, "SILAHKAN TUNJUKKAN BARCODE", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      printCenter(133, "YANG ADA DI AKUN PENGGUNA", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      
+      gfx->fillRoundRect(190, 170, 100, 45, 8, COLOR_BTN_GRAY);
+      printCenterBox(190, 170, 100, 45, "Batal", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      break;
+
+    case POIN_BERHASIL:
+      drawWebHeader();
+      gfx->fillCircle(240, 140, 30, COLOR_SUCCESS);
+      for (int i = -3; i <= 3; i++) {
+        gfx->drawLine(228, 140 + i, 238, 150 + i, 0xFFFF);
+        gfx->drawLine(238, 150 + i, 254, 130 + i, 0xFFFF);  
+      }
+      printCenter(200, "BERHASIL", &FreeSans12pt7b, COLOR_SUCCESS);
+      break;
+
+    case POIN_GAGAL:
+      drawWebHeader();
+      gfx->fillCircle(240, 140, 30, 0xF800);
+      for (int i = -3; i <= 3; i++) {
+        gfx->drawLine(228 + i, 128, 252 + i, 152, 0xFFFF);
+        gfx->drawLine(252 + i, 128, 228 + i, 152, 0xFFFF); 
+      }
+      printCenter(200, "GAGAL", &FreeSans12pt7b, 0xF800);
+      break;
+
+    case POIN_AKTIF:
+      drawWebHeader();
+      drawPoinValue();
+      
+      // Hanya tombol Selesai (tombol Batal dihilangkan)
+      gfx->fillRoundRect(150, 175, 180, 50, 8, COLOR_SUCCESS);
+      printCenterBox(150, 175, 180, 50, "Selesai", &FreeSansBold9pt7b, 0xFFFF);
+      break;
+
+    case TERIMA_KASIH:
+      drawWebHeader();
+      printCenter(155, "TERIMA KASIH", &FreeSansBold12pt7b, COLOR_SUCCESS);
+      break;
+
+    case VOUCHER_BERHASIL:
+      drawWebHeader();
+      gfx->fillCircle(240, 140, 30, COLOR_SUCCESS);
+      for (int i = -3; i <= 3; i++) {
+        gfx->drawLine(228, 140 + i, 238, 150 + i, 0xFFFF);
+        gfx->drawLine(238, 150 + i, 254, 130 + i, 0xFFFF);  
+      }
+      printCenter(200, "VOUCHER BERHASIL!", &FreeSans12pt7b, COLOR_SUCCESS);
+      break;
+
+    case PERINTAH_BOTOL:
+      drawWebHeader();
+      printCenter(105, "VOUCHER " + String(targetVolume) + " ML", &FreeSansBold9pt7b, COLOR_SUCCESS);
+      if (isBottleDetected) {
+        printCenter(145, "Botol Terdeteksi!", &FreeSans12pt7b, COLOR_SUCCESS);
+        gfx->fillRoundRect(140, 185, 200, 50, 8, COLOR_PRIMARY);
+        printCenterBox(140, 185, 200, 50, "MULAI", &FreeSansBold9pt7b, 0xFFFF);
+      } else {
+        printCenter(145, "Silahkan Taruh Botol Anda!", &FreeSans12pt7b, COLOR_TEXT_DARK);
+        gfx->fillRoundRect(140, 185, 200, 50, 8, COLOR_BTN_GRAY);
+        printCenterBox(140, 185, 200, 50, "MULAI", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      }
+      drawTimerText(); 
+      break;
+
+    case PROSES_PENGISIAN:
+      drawWebHeader();
+      if (isBottleDetected) {
+        printCenter(115, "PROSES PENGISIAN AIR", &FreeSans12pt7b, COLOR_SUCCESS);
+      } else {
+        printCenter(115, "TARUH BOTOL", &FreeSans12pt7b, 0xF800);
+      }
+      gfx->fillRect(60, 150, 360, 45, COLOR_BG);
+      printCenter(180, String(volumeProgress) + " / " + String(targetVolume) + " ML", &FreeSans12pt7b, COLOR_TEXT_DARK);
+      drawTimerText();
+      break;
+      
+    case SELESAI_VERIFIKASI:
+      drawWebHeader();
+      gfx->fillCircle(240, 140, 30, COLOR_SUCCESS);
+      for (int i = -3; i <= 3; i++) {
+        gfx->drawLine(228, 140 + i, 238, 150 + i, 0xFFFF);
+        gfx->drawLine(238, 150 + i, 254, 130 + i, 0xFFFF);  
+      }
+      printCenter(200, "PENGISIAN SELESAI!", &FreeSans12pt7b, COLOR_SUCCESS);
+      break;
+
+    case VOUCHER_GAGAL: 
+      drawWebHeader();
+      gfx->fillCircle(240, 140, 30, 0xF800);
+      for (int i = -3; i <= 3; i++) {
+        gfx->drawLine(228 + i, 128, 252 + i, 152, 0xFFFF);
+        gfx->drawLine(252 + i, 128, 228 + i, 152, 0xFFFF); 
+      }
+      printCenter(200, "VOUCHER GAGAL!", &FreeSans12pt7b, 0xF800);
+      break;
+
+    case AIR_TIDAK_CUKUP: 
+      drawWebHeader();
+      gfx->fillCircle(240, 120, 30, 0xF800); 
+      for (int i = -3; i <= 3; i++) {
+        gfx->drawLine(228 + i, 108, 252 + i, 132, 0xFFFF);
+        gfx->drawLine(252 + i, 108, 228 + i, 132, 0xFFFF); 
+      }
+      printCenter(180, "STOK AIR DI MESIN", &FreeSansBold12pt7b, 0xF800);
+      printCenter(215, "TIDAK CUKUP", &FreeSansBold12pt7b, 0xF800);
+      printCenter(250, "Silakan coba di mesin lain", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      break;
+
+    case MESIN_OFFLINE:
+      gfx->fillScreen(COLOR_BG);
+      // Lingkaran merah dengan ikon tanda seru putih
+      gfx->fillCircle(240, 115, 34, 0xF800);
+      gfx->fillRoundRect(236, 95, 8, 26, 3, 0xFFFF);
+      gfx->fillCircle(240, 131, 4, 0xFFFF);
+      
+      printCenter(185, "MESIN OFFLINE", &FreeSansBold12pt7b, 0xF800);
+      printCenter(215, "Menunggu koneksi jaringan...", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      break;
+
+    case SECRET_PIN:
+      gfx->fillScreen(COLOR_BG);
+      printCenter(145, "MESIN SEDANG MAINTENANCE", &FreeSansBold12pt7b, 0xF800);
+      break;
+
+    case REFILL_SUKSES:
+      drawWebHeader();
+      printCenter(140, "RESET MESIN BERHASIL", &FreeSansBold12pt7b, COLOR_SUCCESS);
+      printCenter(180, "Dispenser di-reset ke kondisi penuh.", &FreeSansBold9pt7b, COLOR_TEXT_DARK);
+      break;
+
+    case LOG_ERROR:
+      gfx->fillScreen(COLOR_BG);
+      gfx->fillRect(0, 0, 480, 55, 0xF800); 
+      gfx->setFont(&FreeSansBold12pt7b); gfx->setTextColor(0xFFFF); gfx->setCursor(20, 36);
+      gfx->print("SYSTEM ERROR LOGGED");
+      
+      printCenter(120, "ERR_FLOW: Sensor macet!", &FreeSans12pt7b, COLOR_TEXT_DARK);
+      printCenter(160, "Mode darurat aktif otomatis.", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      printCenter(220, "Ketik 'clear' di Serial untuk restart device.", &FreeSansBold9pt7b, COLOR_TEXT_MUTED);
+      break;
+  }
+}
