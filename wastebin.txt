@@ -1,6 +1,5 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <HX711.h>
@@ -13,69 +12,100 @@
 enum ArahPutar  { ARAH_STOP, ARAH_KE_L, ARAH_KE_B, ARAH_REM };
 enum Posisi     { POS_V, POS_L, POS_B, POS_TIDAK_TAHU };
 enum StatusDrum { DIAM, JEDA, GERAK, REM, TUNGGU_DROP };       // State motor DC
-enum Sesi {                                                    // State alur botol
-  SESI_BUTUH_KAL,     // Belum kalibrasi / tare, ketik 'kal'
-  SESI_KALIBRASI,     // Mode kalibrasi (alur botol dimatikan)
-  SESI_HOMING,        // Menuju V setelah boot / ERROR / perintah 'v'
-  SESI_MANUAL,        // Gerak manual ke L atau B via perintah Serial 'l' / 'b'
-  SESI_PENDINGIN,     // Baru sampai V, tunggu COOLDOWN_MS
-  SESI_SIAP,          // V kosong, menunggu botol
-  SESI_STABILISASI,   // Benda terdeteksi, tunggu berat stabil
-  SESI_TOLAK_V,       // Ditolak di V, tunggu diambil user
-  SESI_KE_L,          // Drum V -> L
-  SESI_CEK_IR,        // Di L, menunggu sensor Infrared mendeteksi botol
-  SESI_TUNGGU_CAM,    // IR kena, menunggu ESP32-CAM selesai 5x potret AI
-  SESI_KEPUTUSAN,     // Di L (khusus mode paksa buang / override manual)
-  SESI_KE_B,          // Drum L -> V -> B -> (otomatis) V
-  SESI_KE_V_TOLAK,    // Drum L -> V (botol ditolak)
-  SESI_ERROR          // Gagal gerak / kabel motor terbalik, ketik 'v' untuk homing
+enum ModeTorsi  { TORSI_LEPAS_SEMUA = 0, TORSI_TAHAN_KUNCI = 1, TORSI_TAHAN_SEMUA = 2 };
+enum Sesi {                                                    // State alur botol & pintu 1
+  SESI_BUTUH_KAL,       // Belum kalibrasi / tare, ketik 'kal'
+  SESI_KALIBRASI,       // Mode kalibrasi (pintu dibuka, auto-lock dimatikan)
+  SESI_HOMING,          // Menuju V setelah boot / ERROR / perintah 'v'
+  SESI_MANUAL,          // Gerak manual ke L atau B via perintah Serial 'l' / 'b'
+  SESI_PENDINGIN,       // Baru sampai V, tunggu COOLDOWN_MS sebelum siap
+  SESI_SIAP,            // V kosong & pintu terkunci, menunggu botol (tes) / sesi user (produksi)
+  SESI_TUNGGU_PINTU,    // Pintu 1 terbuka, tunggu user masukkan botol & tutup sampai SW_PINTU1
+  SESI_MENGUNCI_PINTU,  // Servo sedang mengunci grendel (non-blocking SERVO_GERAK_MS)
+  SESI_STABILISASI,     // Pintu terkunci, tunggu berat stabil awal di V
+  SESI_TOLAK_V,         // Ditolak di V / balik dari L, tunggu botol diambil / diganti
+  SESI_KE_L,            // Drum V -> L
+  SESI_CEK_US,          // Di L, menunggu sensor Ultrasonic mendeteksi botol (> 39 cm)
+  SESI_TUNGGU_CAM,      // Ultrasonic lolos, menunggu ESP32-CAM kirim HASIL:* (ada timeout)
+  SESI_KE_V_VERIF,      // Drum L -> V untuk timbang ulang setelah lolos AI CAM
+  SESI_VERIF_V,         // Timbang ulang di V: bandingkan dgn berat awal sebelum dibuang ke B
+  SESI_KEPUTUSAN,       // Di L (khusus mode paksa buang / override manual)
+  SESI_KE_B,            // Drum V/L -> B -> (antre poin setelah jatuh) -> V
+  SESI_KE_V_TOLAK,      // Drum L -> V (botol ditolak / timeout US atau CAM)
+  SESI_ERROR            // Gagal gerak / kabel motor terbalik / pintu terbuka saat boot
 };
 
 // ================= KONFIGURASI WIFI & SERVER =================
 const char* WIFI_SSID    = "AquaHub";
 const char* WIFI_PASS    = "12345678";
-const char* SERVER_BASE  = "https://pardonless-superthoroughly-santo.ngrok-free.dev/api";
+const char* SERVER_BASE  = "http://192.168.137.1:8000/api";
 const char* MACHINE_TYPE = "waste_bin";
 
 String macAddr = "";
 volatile bool sesiUserAktif = false;
-float beratBotolTerakhir = 0.0f;
+volatile bool wbStopSesiPending = false;
+volatile bool sedangSamplingKal = false;  // Jeda request HTTP baru saat tare/cal (~3 dtk)
+volatile bool sampahPenuh = false;        // True jika IR wadah pembuangan terhalang >= IR_PENUH_HOLD_MS
+float  beratBotolAwal     = 0.0f;
+float  beratBotolTerakhir = 0.0f;
+String warnaBotolTerakhir = "bening";
 
 Preferences pendPrefs;
 SemaphoreHandle_t wbPendMutex = NULL;
 volatile uint8_t wbPendingCount = 0;
 
 // ================= KONFIGURASI PIN AMAN ESP32 =================
-// --- PIN DRIVER MOTOR L298N (MOTOR DC GEARBOX 12V) ---
-#define MOTOR_ENA     25  // PWM kecepatan ke pin ENA L298N (cabut jumper ENA!)
+// --- PIN DRIVER MOTOR L298N CHANNEL A (MOTOR DC GEARBOX 12V) ---
+#define MOTOR_ENA     25  // PWM kecepatan ke pin ENA L298N (analogWrite, cabut jumper ENA!)
 #define MOTOR_IN1     26  // Arah 1 ke pin IN1 L298N
 #define MOTOR_IN2     18  // Arah 2 ke pin IN2 L298N
 
-// --- PIN 3 LIMIT SWITCH (COM -> GND, NO -> GPIO) ---
+// --- PIN DRIVER LAMPU L298N CHANNEL B (LED STRIP PUTIH 12V DI POSISI L) ---
+#define LAMPU_ENB_PIN      33     // PWM kecerahan ke pin ENB L298N
+#define LAMPU_LEDC_CH      2      // Timer 1 (terpisah dari Timer 0 motor & Timer 3 servo)
+#define LAMPU_PWM_FREQ     5000   // 5 kHz agar bebas garis flicker di kamera ESP32-CAM
+#define LAMPU_PWM_RES_BIT  8      // 8-bit (0 - 255)
+#define LAMPU_PWM_DEFAULT  80     // Kecerahan awal (~31%, bisa diubah via perintah 'lampu <0-255>')
+#define LAMPU_PREVIEW_MS   3000UL // Durasi nyala preview saat atur 'lampu <0-255>' di posisi V
+
+// --- PIN 3 LIMIT SWITCH DRUM (COM -> GND, NO -> GPIO) ---
 #define SW_STANDBY    13  // Limit Switch V (Tengah / Standby)
 #define SW_POTRET     14  // Limit Switch L (Kiri / Potret AI)
 #define SW_BUANG      27  // Limit Switch B (Kanan / Buang)
+
+// --- PIN PINTU 1 (SERVO GRENDEL & LIMIT SWITCH PINTU) ---
+#define SERVO_PINTU1_PIN  19  // Signal servo grendel pintu 1 (adaptor 5V eksternal + common GND)
+#define SW_PINTU1_PIN     21  // Limit switch bawah pintu 1 (COM -> GND, NO -> GPIO 21)
+
+// --- KONFIGURASI LEDC NATIVE KHUSUS SERVO (TIMER 3, TERPISAH DARI analogWrite MOTOR) ---
+#define SERVO_LEDC_CH      6      // Timer 3 (jauh dari Timer 0 milik analogWrite motor)
+#define SERVO_PWM_FREQ     50     // 50 Hz standar servo
+#define SERVO_PWM_RES_BIT  14     // 14-bit (0 - 16383)
+#define SERVO_MIN_US       500    // Lebar pulsa 0 deg
+#define SERVO_MAX_US       2400   // Lebar pulsa 180 deg
 
 // --- PIN LOAD CELL HX711 ---
 #define HX711_DT      22
 #define HX711_SCK     23
 
-// --- PIN SENSOR INFRARED & UART ESP32-CAM ---
-#define IR_PIN        32  // Sensor Infrared di posisi L (Active LOW)
+// --- PIN SENSOR ULTRASONIC (POSISI L), INFRARED (PENUH), & UART ESP32-CAM ---
+#define US_TRIG_PIN   16  // Trigger sensor Ultrasonic di posisi L (kosong krn DF_TX_ONLY = 1)
+#define US_ECHO_PIN   34  // Echo sensor Ultrasonic (input-only; pakai voltage divider jika 5V!)
+#define IR_PIN        32  // Sensor Infrared di dalam pembuangan sampah (Active LOW = terhalang/penuh)
 #define CAM_RX_PIN    4   // Terhubung ke pin U0T / TX ESP32-CAM
 #define CAM_TX_PIN    5   // Terhubung ke pin U0R / RX ESP32-CAM
 
 // --- PIN DFPLAYER MINI (AUDIO MASKOT WASTE BIN) ---
-#define DFPLAYER_RX   16  // Opsional (mode TX-only)
+#define DFPLAYER_RX   16  // Tidak dipakai saat DF_TX_ONLY = 1 (GPIO 16 dipakai US_TRIG_PIN)
 #define DFPLAYER_TX   17  // Hubungkan ke pin RX DFPlayer (via resistor 1k Ohm)
 #define DF_TX_ONLY    1
 #define DF_VOLUME     30
 
 // ================= MAPPING TREK AUDIO MP3 WASTE BIN =================
 #define WB_AUDIO_BOTOL_DITERIMA   1  // 0001.mp3: Botol diterima & poin masuk
-#define WB_AUDIO_TERLALU_RINGAN   2  // 0002.mp3: Ditolak (< 5g) + ambil kembali
-#define WB_AUDIO_TERLALU_BERAT    3  // 0003.mp3: Ditolak (> 50g) + ambil kembali
-#define WB_AUDIO_BUKAN_BOTOL      4  // 0004.mp3: Ditolak (bukan botol plastik) + ambil kembali
+#define WB_AUDIO_TERLALU_RINGAN   2  // 0002.mp3: Ditolak (ringan / di luar toleransi)
+#define WB_AUDIO_TERLALU_BERAT    3  // 0003.mp3: Ditolak (terlalu berat / ada air/tutup)
+#define WB_AUDIO_BUKAN_BOTOL      4  // 0004.mp3: Ditolak (bukan botol / hijau / bertutup)
 
 SoftwareSerial wbDFSerial;
 DFRobotDFPlayerMini wbDFPlayer;
@@ -86,67 +116,137 @@ void wbPlaySuara(uint8_t nomor) {
   wbDFPlayer.play(nomor);
 }
 
-// ================= LOGIKA SWITCH & IR =================
+// ================= LOGIKA SWITCH & IR PENUH =================
 #define SWITCH_TEKAN  LOW   // INPUT_PULLUP (COM ke GND, NO ke GPIO -> tekan = LOW)
-#define IR_TERDETEKSI LOW   // Sensor IR Active LOW saat objek terdeteksi
+#define IR_TERHALANG  LOW   // Sensor IR Active LOW saat wadah sampah terhalang / penuh
+
+// ================= PARAMETER PINTU 1 & MODE OPERASI =================
+#define   CEK_SW_PINTU1_MOTOR      1
+// 1 = tes otomatis (taruh botol di V langsung timbang & gerak ke L -> V(verif) -> B tanpa QR)
+// 0 = mode produksi penuh (wajib scan QR + siklus buka-tutup SW_P1)
+#define   MODE_TES_AUTO_BERAT      1
+
+const int POSISI_KUNCI             = 0;        // Sudut grendel terkunci
+const int POSISI_BUKA_DEFAULT      = 90;       // Default awal aman (ditimpa otomatis oleh NVS dari 'setbuka')
+#define   SERVO_GERAK_MS           600UL       // Durasi gerak servo non-blocking sebelum lepas torsi
+#define   SW_PINTU_DEBOUNCE_MS     250UL       // Debounce switch pintu 1 (rapat / terbuka)
+#define   TIMEOUT_TUNGGU_BOTOL_MS  35000UL     // Samakan dgn COUNTDOWN_SEC (35 dtk) Water Charger
+#define   AKTIFKAN_PAKSA_BUANG     0           // 0 = mati (aman utk pintu 1); 1 = aktif
+#define   KIRIM_STOP_SESI_SERVER   1           // Backend sudah mendukung mac_address di /mesin/point/stop
 
 // ================= PARAMETER MOTOR DC & GERAK =================
-#define PWM_DEFAULT       140    // Kecepatan motor 0-255 (140 ≈ 55% dari 40 RPM -> ~20 RPM halus)
-#define PWM_MIN           60     // Batas bawah PWM agar torsi tetap kuat memutar drum
-#define PWM_MAX           255    // Batas atas PWM
-#define JEDA_START_MS     300    // Jeda singkat sebelum motor mulai jalan
-#define REM_MS            150    // Durasi rem elektronik (kunci rotor) saat switch target kena
-#define DROP_MS           2500   // Tunggu botol jatuh di posisi Buang (B)
-#define DEBOUNCE_MS       20     // Debounce switch agar respon cepat
-#define TIMEOUT_MS        12000  // Batas maksimum waktu gerak (pengaman jika switch/mekanik macet)
-#define COOLDOWN_MS       2000   // Setelah drum berhenti: jeda stabilisasi sebelum input berikutnya
+#define PWM_DEFAULT          140
+#define PWM_DARI_B_DEFAULT   220
+#define PWM_KICKSTART        255
+#define KICKSTART_B_MS       200
+#define PWM_MIN              60
+#define PWM_MAX              255
+#define JEDA_START_MS        300
+#define REM_MS               160
+#define DROP_MS              2500
+#define DEBOUNCE_MS          20
+#define SYNC_POS_DEBOUNCE_MS 100UL
+#define TIMEOUT_MS           12000
+#define COOLDOWN_MS          2000
 
-// ================= PARAMETER IR & KAMERA AI =================
-#define IR_DEBOUNCE_MS    100    // Objek harus stabil di depan IR 100ms sebelum trigger kamera
-#define TIMEOUT_IR_MS     10000  // Pengaman: jika di L tapi IR tidak kena dalam 10 dtk -> tolak ke V
-#define CAM_RETRY_CMD_MS  2000   // Kirim ulang "CEK_BOTOL" tiap 2 dtk jika belum dapat ACK_CEK
+// ================= PARAMETER ULTRASONIC (L), IR PENUH, & KAMERA AI =================
+#define US_JARAK_BOTOL_MIN_CM  39.0f   // > 39 cm dianggap ada botol di posisi L
+#define US_ECHO_TIMEOUT_US     30000UL // Timeout pulseIn (~5 meter maks)
+#define US_READ_INTERVAL_MS    150UL   // Interval sampling Ultrasonic agar tidak blocking
+#define US_DEBOUNCE_MS         300UL   // Jeda stabil Ultrasonic > 39 cm
+#define TIMEOUT_US_MS          10000UL // Timeout tunggu botol terbaca Ultrasonic di posisi L
+
+#define IR_PENUH_HOLD_MS       5000UL  // Terhalang terus 5 dtk -> status sampah penuh
+#define IR_AMAN_HOLD_MS        3000UL  // Kosong terus 3 dtk -> status kembali aman
+
+#define CAM_RETRY_CMD_MS       2000
+#define TIMEOUT_CAM_HASIL_MS   25000
 
 // ================= PARAMETER LOAD CELL =================
-#define JUMLAH_SAMPEL        10      // Jendela rata-rata (HX711 10 SPS = ~1 dtk)
-#define SETTLE_MS            2000    // Tunggu getaran/pantulan reda; harus >= JUMLAH_SAMPEL x 100 ms
-#define TOLERANSI_STABIL_G   1.0f    // Selisih max-min jendela (gram) agar berat dianggap stabil
-#define TOLERANSI_STABIL_RAW 300     // Idem dalam hitungan raw (untuk tare/kalibrasi)
-#define MIN_SINYAL_RAW       2000    // Beban kalibrasi minimal menghasilkan segini hitungan
-#define FAKTOR_DEFAULT       510.0f  // Estimasi awal dari uji botol 16g (ditimpa otomatis saat 'cal')
+#define JUMLAH_SAMPEL        10
+#define JUMLAH_SAMPEL_KAL    30
+#define TRIM_KAL             5
+#define SETTLE_MS            2000
+#define TOLERANSI_STABIL_G   1.5f
+#define TOLERANSI_STABIL_RAW 300
+#define TOLERANSI_KAL_RAW    800
+#define MIN_SINYAL_RAW       2000
+#define FAKTOR_DEFAULT       510.0f
 
-// ================= PARAMETER VERDICT BERAT (gram) =================
-#define AMBANG_KOSONG_G      3.0f    // |berat| <= 3.0g dianggap sekat kosong
-#define AMBANG_ADA_BENDA_G   4.5f    // Berat > 4.5g memicu deteksi botol masuk
-#define BERAT_MIN_G          5.0f    // Batas minimal botol kecil (5-14g = 10 poin)
-#define BERAT_MAX_G          50.0f   // Batas maksimal botol besar (26-50g = 50 poin; >50g ditolak)
-#define TIMEOUT_STABIL_MS    8000    // Berat tidak stabil selama ini = ditolak (bergoyang / ada cairan?)
-#define TIMEOUT_AMBIL_MS     20000   // Botol ditolak tidak diambil -> paksa buang
+// ================= PARAMETER VERDICT BERAT SESUAI EXCEL (gram) =================
+#define AMBANG_KOSONG_G      3.0f    // <= 3.0g dianggap sekat kosong
+#define AMBANG_ADA_BENDA_G   4.5f    // >= 4.5g memicu timbang otomatis saat MODE_TES_AUTO_BERAT == 1
+#define BERAT_600_MIN_G      14.0f   // PET 600 mL tanpa tutup (min)
+#define BERAT_600_MAX_G      18.0f   // PET 600 mL tanpa tutup (max)
+#define BERAT_1500_MIN_G     25.0f   // PET 1.500 mL tanpa tutup (min)
+#define BERAT_1500_MAX_G     35.0f   // PET 1.500 mL tanpa tutup (max)
+#define BERAT_OVER_G         50.0f   // > 50g dianggap benda asing / luar lingkup
+#define TOLERANSI_VERIF_G    2.0f    // Maks selisih timbang awal vs timbang ulang di V
+#define TIMEOUT_STABIL_MS    8000    // Berat tidak stabil selama ini = ditolak
+#define TIMEOUT_AMBIL_MS     20000   // Dipakai hanya jika AKTIFKAN_PAKSA_BUANG == 1
 
 // ================= VARIABEL STATE =================
 Posisi     posisiSekarang = POS_TIDAK_TAHU;
+Posisi     posisiTerakhir = POS_TIDAK_TAHU;
 Posisi     posisiTarget   = POS_TIDAK_TAHU;
 Posisi     posisiAsal     = POS_TIDAK_TAHU;
+Posisi     posRawDiam     = POS_TIDAK_TAHU;
 StatusDrum statusSekarang = DIAM;
 Sesi       sesi           = SESI_BUTUH_KAL;
 ArahPutar  arahAktif      = ARAH_STOP;
 
-uint8_t       pwmMotor            = PWM_DEFAULT;
-unsigned long waktuMulaiGerak     = 0;
-unsigned long waktuBerhenti       = 0;
-unsigned long waktuMulaiRem       = 0;
-unsigned long waktuDrop           = 0;
-unsigned long waktuKena           = 0;
-unsigned long waktuSalah          = 0;
-unsigned long waktuBenda          = 0;
-unsigned long waktuTolak          = 0;
-unsigned long waktuMulaiIR        = 0;
-unsigned long waktuDebounceIR     = 0;
-unsigned long waktuKirimCam       = 0;
-unsigned long lastReadTime        = 0;
-bool          paksaBuang          = false;
-bool          camAckDiterima      = false;
-bool          sudahLepasAsal      = false;
-String        uartCamBuffer       = "";
+uint8_t       pwmMotor                 = PWM_DEFAULT;
+uint8_t       pwmDariB                 = PWM_DARI_B_DEFAULT;
+uint8_t       pwmLampu                 = LAMPU_PWM_DEFAULT;
+uint8_t       dutyLampuAktual          = 0;
+bool          lampuPreviewAktif        = false;
+unsigned long waktuPreviewLampu        = 0;
+bool          kickstartB               = false;
+unsigned long waktuMulaiGerak          = 0;
+unsigned long waktuBerhenti            = 0;
+unsigned long waktuMulaiRem            = 0;
+unsigned long waktuDrop                = 0;
+unsigned long waktuKena                = 0;
+unsigned long waktuSalah               = 0;
+unsigned long waktuUbahPosDiam         = 0;
+unsigned long waktuBenda               = 0;
+unsigned long waktuTolak               = 0;
+unsigned long waktuMulaiUS             = 0;
+unsigned long waktuDebounceUS          = 0;
+unsigned long waktuBacaUS              = 0;
+float         jarakUSTerakhirCm        = -1.0f;
+unsigned long waktuMulaiIRPenuh        = 0;
+unsigned long waktuMulaiIRAman         = 0;
+bool          pesanPenuhTercetak       = false;
+bool          pingStatusPenuhKirim     = false;
+unsigned long waktuKirimCam            = 0;
+unsigned long waktuMulaiCam            = 0;
+unsigned long lastReadTime             = 0;
+bool          paksaBuang               = false;
+bool          botolDiterimaSiapPoin    = false;
+bool          camAckDiterima           = false;
+String        uartCamBuffer            = "";
+const __FlashStringHelper* alasanTolakTerakhir = nullptr;
+
+// ================= VARIABEL SERVO & SWITCH PINTU 1 =================
+int           posisiBuka                   = POSISI_BUKA_DEFAULT;
+uint8_t       modeTorsiServo               = TORSI_LEPAS_SEMUA;
+bool          servoTorsiAktif              = false;
+bool          pintuTerkunci                = true;
+bool          pintuManualBuka              = false;
+bool          servoSedangGerak             = false;
+int           sudutServoSekarang           = POSISI_KUNCI;
+unsigned long waktuMulaiServo              = 0;
+bool          pintuTertutup                = false;
+bool          pintuRawLast                 = false;
+unsigned long waktuDebouncePintu           = 0;
+bool          pintuPernahDibuka            = false;
+bool          sesiTimeoutTerkunci          = false;
+bool          tundaKunciKarenaTerbuka      = false;
+bool          pesanTundaTercetak           = false;
+bool          lanjutTimbangSetelahKunci    = false;
+bool          lanjutPaksaBuangSetelahKunci = false;
+unsigned long waktuMulaiTungguPintu        = 0;
 
 // ================= LOAD CELL =================
 HX711       scale;
@@ -169,38 +269,133 @@ unsigned long waktuSampel = 0;
 
 // Forward declarations
 void keputusanAcc();
-void keputusanTolak();
+void keputusanTolak(const __FlashStringHelper* alasan);
+void masukTungguPintu(unsigned long sekarang);
+void tolakDiV(const __FlashStringHelper* alasan);
+void resetBuffer();
 
-// ================= ANTREAN POIN & KOMUNIKASI CLOUD (CORE 0) =================
-void wbQueueDeposit(float beratGram) {
+// ================= UTILITAS =================
+bool isAngkaValid(String s) {
+  s.trim();
+  if (s.length() == 0) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    if (!isDigit(s[i])) return false;
+  }
+  return true;
+}
+
+bool beratValidExcel(float g) {
+  bool masuk600  = (g >= BERAT_600_MIN_G  && g <= BERAT_600_MAX_G);
+  bool masuk1500 = (g >= BERAT_1500_MIN_G && g <= BERAT_1500_MAX_G);
+  return (masuk600 || masuk1500);
+}
+
+const __FlashStringHelper* namaModeTorsi(uint8_t mode) {
+  switch (mode) {
+    case TORSI_TAHAN_KUNCI: return F("KUNCI (tahan saat kunci saja)");
+    case TORSI_TAHAN_SEMUA: return F("ON (tahan terus)");
+    default:                return F("OFF (lepas setelah gerak / dingin)");
+  }
+}
+
+bool butuhTorsiB(ArahPutar arah) {
+  if (posisiAsal == POS_B) return true;
+  if (posisiAsal == POS_TIDAK_TAHU && posisiTerakhir == POS_B && arah == ARAH_KE_L) return true;
+  return false;
+}
+
+uint8_t pwmTargetAktif(ArahPutar arah) {
+  return butuhTorsiB(arah) ? pwmDariB : pwmMotor;
+}
+
+// ================= KONTROL LAMPU KAMERA (CHANNEL B L298N, OTOMATIS DI POS_L) =================
+void updateLampuKamera(unsigned long sekarang) {
+  bool diPosisiPotret = (statusSekarang == DIAM && posisiSekarang == POS_L && sesi != SESI_ERROR);
+  if (diPosisiPotret) {
+    lampuPreviewAktif = false;
+  } else if (lampuPreviewAktif && (sekarang - waktuPreviewLampu >= LAMPU_PREVIEW_MS)) {
+    lampuPreviewAktif = false;
+  }
+
+  uint8_t dutyTarget = (diPosisiPotret || lampuPreviewAktif) ? pwmLampu : 0;
+  if (dutyTarget != dutyLampuAktual) {
+    dutyLampuAktual = dutyTarget;
+    ledcWrite(LAMPU_ENB_PIN, dutyLampuAktual);
+  }
+}
+
+void infoLampuKamera() {
+  Serial.print(F(">> [LAMPU] Kecerahan tersimpan = "));
+  Serial.print(pwmLampu);
+  Serial.print(F("/255 | Status saat ini = "));
+  Serial.println(dutyLampuAktual > 0 ? F("NYALA") : F("MATI (otomatis nyala saat di posisi L)"));
+}
+
+void aturKecerahanLampu(String arg) {
+  if (!isAngkaValid(arg)) {
+    Serial.println(F(">> [DITOLAK] Format: lampu <0-255>, contoh: lampu 80"));
+    return;
+  }
+  int nilai = arg.toInt();
+  if (nilai < 0 || nilai > 255) {
+    Serial.println(F(">> [DITOLAK] Nilai kecerahan lampu harus antara 0 - 255."));
+    return;
+  }
+  pwmLampu = (uint8_t)nilai;
+  prefs.begin("rvm", false);
+  prefs.putUChar("lampu", pwmLampu);
+  prefs.end();
+
+  bool diPosisiPotret = (statusSekarang == DIAM && posisiSekarang == POS_L && sesi != SESI_ERROR);
+  if (!diPosisiPotret && pwmLampu > 0) {
+    lampuPreviewAktif = true;
+    waktuPreviewLampu = millis();
+  }
+  updateLampuKamera(millis());
+
+  Serial.print(F(">> [LAMPU] Kecerahan diset ke "));
+  Serial.print(pwmLampu);
+  Serial.print(F("/255 (tersimpan). "));
+  if (diPosisiPotret) {
+    Serial.println(F("Diterapkan langsung di posisi L."));
+  } else if (pwmLampu > 0) {
+    Serial.println(F("Preview nyala 3 dtk, otomatis mati lagi setelahnya."));
+  } else {
+    Serial.println(F("Lampu dimatikan (0)."));
+  }
+}
+
+// ================= ANTREAN POIN & KOMUNIKASI LOKAL HTTP (CORE 0) =================
+void wbQueueDeposit(float beratGram, const String& warna) {
   String ref = String(esp_random(), HEX) + String(esp_random(), HEX);
   xSemaphoreTake(wbPendMutex, portMAX_DELAY);
-  uint8_t n = pendPrefs.getUChar("n", 0);
+  uint8_t n = pendPrefs.isKey("n") ? pendPrefs.getUChar("n", 0) : 0;
   if (n < 10) {
     pendPrefs.putString(("r" + String(n)).c_str(), ref);
     pendPrefs.putFloat(("w" + String(n)).c_str(), beratGram);
+    pendPrefs.putString(("c" + String(n)).c_str(), warna);
     pendPrefs.putUChar("n", n + 1);
     wbPendingCount = n + 1;
   }
   xSemaphoreGive(wbPendMutex);
-  Serial.println(">> [CLOUD] Botol masuk antrean kirim poin (" + String(beratGram, 1) + " g)");
+  Serial.println(">> [CLOUD] Botol masuk antrean kirim poin (" + warna + ", " + String(beratGram, 1) + " g)");
 }
 
 int wbHttpPost(const char* path, const String& body, String* out) {
   if (WiFi.status() != WL_CONNECTED) return -1;
-  WiFiClientSecure client;
-  client.setInsecure();
+  WiFiClient client;
   HTTPClient http;
+  http.setReuse(false);
   http.setConnectTimeout(5000);
   http.setTimeout(5000);
   int code = -1;
   if (http.begin(client, String(SERVER_BASE) + path)) {
     http.addHeader("Content-Type", "application/json");
-    http.addHeader("ngrok-skip-browser-warning", "69420");
     code = http.POST(body);
     if (out && code > 0) *out = http.getString();
     http.end();
   }
+  client.stop();
   return code;
 }
 
@@ -212,6 +407,11 @@ void wasteBinNetTask(void* pv) {
   bool lastSesiStatus = false;
 
   for (;;) {
+    if (sedangSamplingKal) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
     unsigned long now = millis();
     bool wifiOk = (WiFi.status() == WL_CONNECTED);
 
@@ -240,39 +440,62 @@ void wasteBinNetTask(void* pv) {
       macAddr = WiFi.macAddress();
     }
 
-    // 1. Heartbeat /mesin/ping
+    // 1. Heartbeat /mesin/ping (kirim segera jika status penuh berubah)
     unsigned long intervalPing = pingTerdaftar ? 15000UL : 5000UL;
-    if (lastPing == 0 || now - lastPing >= intervalPing) {
+    bool statusPenuhBerubah = (sampahPenuh != pingStatusPenuhKirim);
+    if (lastPing == 0 || statusPenuhBerubah || now - lastPing >= intervalPing) {
       lastPing = now;
-      StaticJsonDocument<128> req;
+      bool penuhSnap = sampahPenuh;
+      StaticJsonDocument<192> req;
       req["mac_address"]  = macAddr;
       req["machine_type"] = MACHINE_TYPE;
+      req["is_full"]      = penuhSnap;
       String body, resp;
       serializeJson(req, body);
 
       int code = wbHttpPost("/mesin/ping", body, &resp);
       if (code == 200) {
         pingTerdaftar = true;
+        pingStatusPenuhKirim = penuhSnap;
       }
-      Serial.println(">> [PING] MAC: " + macAddr + " | HTTP: " + String(code) + " | Resp: " + resp);
+      Serial.println(">> [PING] MAC: " + macAddr + " | is_full: " + String(penuhSnap ? "true" : "false") +
+                     " | HTTP: " + String(code) + " | Resp: " + resp);
     }
 
-    // 2. Kirim data botol yang tertunda ke /mesin/point/deposit
+    // 2. Stop sesi saat timeout tunggu botol
+    #if KIRIM_STOP_SESI_SERVER
+    if (wbStopSesiPending) {
+      StaticJsonDocument<128> req;
+      req["mac_address"] = macAddr;
+      String body, resp;
+      serializeJson(req, body);
+      int code = wbHttpPost("/mesin/point/stop", body, &resp);
+      if (code >= 200 && code < 500) {
+        wbStopSesiPending = false;
+        sesiUserAktif = false;
+        Serial.println(">> [CLOUD] Stop sesi dikirim (HTTP " + String(code) + ")");
+      }
+    }
+    #endif
+
+    // 3. Kirim data botol yang tertunda ke /mesin/point/deposit
     if (wbPendingCount > 0) {
-      String ref;
+      String ref, col;
       float w = 0;
       xSemaphoreTake(wbPendMutex, portMAX_DELAY);
-      uint8_t n = pendPrefs.getUChar("n", 0);
+      uint8_t n = pendPrefs.isKey("n") ? pendPrefs.getUChar("n", 0) : 0;
       if (n > 0) {
         ref = pendPrefs.getString("r0", "");
         w   = pendPrefs.getFloat("w0", 0);
+        col = pendPrefs.getString("c0", "bening");
       }
       xSemaphoreGive(wbPendMutex);
 
       if (n > 0) {
-        StaticJsonDocument<192> doc;
+        StaticJsonDocument<256> doc;
         doc["mac_address"] = macAddr;
         doc["weight_gram"] = w;
+        doc["color"]       = col;
         doc["ref"]         = ref;
         String json, resp;
         serializeJson(doc, json);
@@ -281,10 +504,11 @@ void wasteBinNetTask(void* pv) {
         bool permanentReject = (code >= 400 && code < 500 && code != 408 && code != 429);
         if ((code >= 200 && code < 300) || (permanentReject && ++headFails >= 5)) {
           xSemaphoreTake(wbPendMutex, portMAX_DELAY);
-          uint8_t cur = pendPrefs.getUChar("n", 0);
+          uint8_t cur = pendPrefs.isKey("n") ? pendPrefs.getUChar("n", 0) : 0;
           for (uint8_t i = 1; i < cur; i++) {
             pendPrefs.putString(("r" + String(i - 1)).c_str(), pendPrefs.getString(("r" + String(i)).c_str(), ""));
             pendPrefs.putFloat(("w" + String(i - 1)).c_str(), pendPrefs.getFloat(("w" + String(i)).c_str(), 0));
+            pendPrefs.putString(("c" + String(i - 1)).c_str(), pendPrefs.getString(("c" + String(i)).c_str(), "bening"));
           }
           if (cur > 0) {
             pendPrefs.putUChar("n", cur - 1);
@@ -297,7 +521,7 @@ void wasteBinNetTask(void* pv) {
       }
     }
 
-    // 3. Cek apakah ada user yang sedang scan QR di Water Charger tiap 2.5 detik
+    // 4. Cek apakah ada user yang sedang scan QR di Water Charger tiap 2.5 detik
     if (now - lastStatus >= 2500) {
       lastStatus = now;
       StaticJsonDocument<128> req;
@@ -326,11 +550,193 @@ void wasteBinNetTask(void* pv) {
   }
 }
 
-// ================= PEMBACA SWITCH & IR =================
-bool cekStandby() { return digitalRead(SW_STANDBY) == SWITCH_TEKAN; }
-bool cekPotret()  { return digitalRead(SW_POTRET)  == SWITCH_TEKAN; }
-bool cekBuang()   { return digitalRead(SW_BUANG)   == SWITCH_TEKAN; }
-bool cekIR()      { return digitalRead(IR_PIN)     == IR_TERDETEKSI; }
+// ================= PEMBACA SWITCH, IR PENUH, & ULTRASONIC =================
+bool cekStandby()     { return digitalRead(SW_STANDBY)    == SWITCH_TEKAN; }
+bool cekPotret()      { return digitalRead(SW_POTRET)     == SWITCH_TEKAN; }
+bool cekBuang()       { return digitalRead(SW_BUANG)      == SWITCH_TEKAN; }
+bool cekPintu1Raw()   { return digitalRead(SW_PINTU1_PIN) == SWITCH_TEKAN; }
+bool cekIRTerhalang() { return digitalRead(IR_PIN)        == IR_TERHALANG; }
+
+float bacaJarakUltrasonicCm() {
+  digitalWrite(US_TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(US_TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(US_TRIG_PIN, LOW);
+  unsigned long durasi = pulseIn(US_ECHO_PIN, HIGH, US_ECHO_TIMEOUT_US);
+  if (durasi == 0) return -1.0f;
+  return (durasi * 0.0343f) / 2.0f;
+}
+
+void updateStatusPenuhIR(unsigned long sekarang) {
+  bool terhalang = cekIRTerhalang();
+  if (terhalang) {
+    waktuMulaiIRAman = 0;
+    if (waktuMulaiIRPenuh == 0) {
+      waktuMulaiIRPenuh = sekarang;
+    } else if (!sampahPenuh && (sekarang - waktuMulaiIRPenuh >= IR_PENUH_HOLD_MS)) {
+      sampahPenuh = true;
+      pesanPenuhTercetak = false;
+      Serial.println(F(">> [PENUH] Sensor IR di wadah sampah terhalang >= 5 dtk! Status: SAMPAH PENUH."));
+    }
+  } else {
+    waktuMulaiIRPenuh = 0;
+    if (sampahPenuh) {
+      if (waktuMulaiIRAman == 0) {
+        waktuMulaiIRAman = sekarang;
+      } else if (sekarang - waktuMulaiIRAman >= IR_AMAN_HOLD_MS) {
+        sampahPenuh = false;
+        pesanPenuhTercetak = false;
+        Serial.println(F(">> [AMAN] Sensor IR wadah sampah kembali kosong >= 3 dtk. Mesin siap menerima botol."));
+      }
+    } else {
+      waktuMulaiIRAman = 0;
+    }
+  }
+}
+
+// ================= KONTROL SERVO LEDC NATIVE & DEBOUNCE PINTU 1 =================
+uint32_t sudutKeDutyServo(int sudut) {
+  int s = constrain(sudut, 0, 180);
+  uint32_t us = map(s, 0, 180, SERVO_MIN_US, SERVO_MAX_US);
+  const uint32_t maxDuty  = (1UL << SERVO_PWM_RES_BIT) - 1;
+  const uint32_t periodUs = 1000000UL / SERVO_PWM_FREQ;
+  return (us * maxDuty) / periodUs;
+}
+
+void lepasTorsiServo() {
+  ledcWrite(SERVO_PINTU1_PIN, 0);
+  servoTorsiAktif = false;
+}
+
+void gerakkanServo(int sudutTarget, bool statusKunci) {
+  int s = constrain(sudutTarget, 0, 180);
+  ledcWrite(SERVO_PINTU1_PIN, sudutKeDutyServo(s));
+  sudutServoSekarang = s;
+  pintuTerkunci      = statusKunci;
+  servoSedangGerak   = true;
+  servoTorsiAktif    = true;
+  waktuMulaiServo    = millis();
+}
+
+bool servoSiap() {
+  return !servoSedangGerak;
+}
+
+void updatePintu1(unsigned long sekarang) {
+  if (servoSedangGerak && (sekarang - waktuMulaiServo >= SERVO_GERAK_MS)) {
+    servoSedangGerak = false;
+    bool harusTahan = (modeTorsiServo == TORSI_TAHAN_SEMUA) ||
+                      (modeTorsiServo == TORSI_TAHAN_KUNCI && pintuTerkunci);
+    if (!harusTahan && servoTorsiAktif) {
+      lepasTorsiServo();
+    }
+  }
+
+  bool raw = cekPintu1Raw();
+  if (raw != pintuRawLast) {
+    pintuRawLast       = raw;
+    waktuDebouncePintu = sekarang;
+  } else if (raw != pintuTertutup && (sekarang - waktuDebouncePintu >= SW_PINTU_DEBOUNCE_MS)) {
+    pintuTertutup = raw;
+    Serial.println(pintuTertutup ? F(">> [SW_P1] Pintu 1 tertutup rapat.") : F(">> [SW_P1] Pintu 1 terbuka."));
+  }
+}
+
+void bukaPintu1() {
+  if (pintuTerkunci || sudutServoSekarang != posisiBuka) {
+    Serial.print(F(">> [PINTU 1] Membuka grendel ("));
+    Serial.print(posisiBuka);
+    Serial.println(F(" deg)..."));
+    gerakkanServo(posisiBuka, false);
+  }
+}
+
+bool kunciPintu1() {
+  if (!pintuTertutup) {
+    Serial.println(F(">> [PINTU 1 DITUNDA] Pintu belum menyentuh SW_P1, tidak mengunci."));
+    return false;
+  }
+  pintuManualBuka = false;
+  if (!pintuTerkunci || sudutServoSekarang != POSISI_KUNCI) {
+    Serial.print(F(">> [PINTU 1] Mengunci grendel ("));
+    Serial.print(POSISI_KUNCI);
+    Serial.println(F(" deg)..."));
+    gerakkanServo(POSISI_KUNCI, true);
+  }
+  return true;
+}
+
+void perintahBukaPintu() {
+  pintuManualBuka = true;
+  Serial.print(F(">> [MANUAL] Membuka grendel ke "));
+  Serial.print(posisiBuka);
+  Serial.println(F(" deg..."));
+  gerakkanServo(posisiBuka, false);
+}
+
+void perintahKunciPintu() {
+  if (!pintuTertutup) {
+    Serial.println(F(">> [DITOLAK] Pintu 1 masih terbuka! Tutup sampai SW_P1 ditekan dulu."));
+    return;
+  }
+  kunciPintu1();
+}
+
+void aturSudutBuka(String arg) {
+  if (!isAngkaValid(arg)) {
+    Serial.println(F(">> [DITOLAK] Format: setbuka <0-180>, contoh: setbuka 45"));
+    return;
+  }
+  int sudut = arg.toInt();
+  if (sudut < 0 || sudut > 180) {
+    Serial.println(F(">> [DITOLAK] Sudut buka harus antara 0 - 180 derajat."));
+    return;
+  }
+  posisiBuka      = sudut;
+  pintuManualBuka = true;
+  prefs.begin("rvm", false);
+  prefs.putInt("buka", posisiBuka);
+  prefs.end();
+  Serial.print(F(">> [SETBUKA] Sudut buka diset ke "));
+  Serial.print(posisiBuka);
+  Serial.println(F(" deg (tersimpan). Menggerakkan servo untuk uji..."));
+  gerakkanServo(posisiBuka, false);
+}
+
+void aturModeTorsi(String arg) {
+  arg.trim();
+  arg.toLowerCase();
+  if (arg == "off") {
+    modeTorsiServo = TORSI_LEPAS_SEMUA;
+  } else if (arg == "kunci") {
+    modeTorsiServo = TORSI_TAHAN_KUNCI;
+  } else if (arg == "on") {
+    modeTorsiServo = TORSI_TAHAN_SEMUA;
+  } else {
+    Serial.println(F(">> [DITOLAK] Format: torsi off | torsi kunci | torsi on"));
+    return;
+  }
+
+  prefs.begin("rvm", false);
+  prefs.putUChar("torsi", modeTorsiServo);
+  prefs.end();
+
+  if (!servoSedangGerak) {
+    bool harusTahan = (modeTorsiServo == TORSI_TAHAN_SEMUA) ||
+                      (modeTorsiServo == TORSI_TAHAN_KUNCI && pintuTerkunci);
+    if (harusTahan) {
+      ledcWrite(SERVO_PINTU1_PIN, sudutKeDutyServo(sudutServoSekarang));
+      servoTorsiAktif = true;
+    } else {
+      lepasTorsiServo();
+    }
+  }
+
+  Serial.print(F(">> [TORSI] Mode diset ke: "));
+  Serial.print(namaModeTorsi(modeTorsiServo));
+  Serial.println(F(" (tersimpan)."));
+}
 
 const __FlashStringHelper* namaPosisi(Posisi p) {
   switch (p) {
@@ -338,6 +744,15 @@ const __FlashStringHelper* namaPosisi(Posisi p) {
     case POS_L: return F("L (Potret)");
     case POS_B: return F("B (Buang)");
     default:    return F("TIDAK DIKETAHUI");
+  }
+}
+
+const __FlashStringHelper* namaPosisiPendek(Posisi p) {
+  switch (p) {
+    case POS_V: return F("V");
+    case POS_L: return F("L");
+    case POS_B: return F("B");
+    default:    return F("?");
   }
 }
 
@@ -353,33 +768,79 @@ const __FlashStringHelper* namaMotor(StatusDrum s) {
 
 const __FlashStringHelper* namaSesi(Sesi s) {
   switch (s) {
-    case SESI_BUTUH_KAL:   return F("BUTUH KAL/TARE");
-    case SESI_KALIBRASI:   return F("MODE KALIBRASI");
-    case SESI_HOMING:      return F("HOMING (ke V)");
-    case SESI_MANUAL:      return F("MANUAL (L/B)");
-    case SESI_PENDINGIN:   return F("PENDINGIN");
-    case SESI_SIAP:        return F("SIAP (tunggu botol)");
-    case SESI_STABILISASI: return F("TUNGGU BERAT STABIL");
-    case SESI_TOLAK_V:     return F("DITOLAK (tunggu diambil)");
-    case SESI_KE_L:        return F("MENUJU L");
-    case SESI_CEK_IR:      return F("CEK SENSOR IR (L)");
-    case SESI_TUNGGU_CAM:  return F("POTRET AI 5X (L)");
-    case SESI_KEPUTUSAN:   return F("TUNGGU ACC/TOLAK");
-    case SESI_KE_B:        return F("MENUJU B / BUANG");
-    case SESI_KE_V_TOLAK:  return F("KEMBALI KE V (ditolak)");
-    default:               return F("ERROR");
+    case SESI_BUTUH_KAL:      return F("BUTUH KAL/TARE");
+    case SESI_KALIBRASI:      return F("MODE KALIBRASI");
+    case SESI_HOMING:         return F("HOMING (ke V)");
+    case SESI_MANUAL:         return F("MANUAL (L/B)");
+    case SESI_PENDINGIN:      return F("PENDINGIN");
+    case SESI_SIAP:           return F("SIAP (tunggu botol/sesi)");
+    case SESI_TUNGGU_PINTU:   return F("TUNGGU PINTU/BOTOL");
+    case SESI_MENGUNCI_PINTU: return F("MENGUNCI PINTU 1");
+    case SESI_STABILISASI:    return F("TIMBANG V (awal)");
+    case SESI_TOLAK_V:        return F("DITOLAK (ambil botol)");
+    case SESI_KE_L:           return F("MENUJU L");
+    case SESI_CEK_US:         return F("CEK ULTRASONIC (L)");
+    case SESI_TUNGGU_CAM:     return F("POTRET AI 5X (L)");
+    case SESI_KE_V_VERIF:     return F("KEMBALI KE V (verif)");
+    case SESI_VERIF_V:        return F("TIMBANG ULANG V");
+    case SESI_KEPUTUSAN:      return F("TUNGGU ACC/TOLAK");
+    case SESI_KE_B:           return F("MENUJU B / BUANG");
+    case SESI_KE_V_TOLAK:     return F("KEMBALI KE V (ditolak)");
+    default:                  return F("ERROR");
   }
 }
 
-void bacaPosisiDariSwitch() {
-  if (cekStandby())     posisiSekarang = POS_V;
-  else if (cekPotret()) posisiSekarang = POS_L;
-  else if (cekBuang())  posisiSekarang = POS_B;
-  else                  posisiSekarang = POS_TIDAK_TAHU;
+Posisi bacaSwitchLangsung() {
+  if (cekStandby()) return POS_V;
+  if (cekPotret())  return POS_L;
+  if (cekBuang())   return POS_B;
+  return POS_TIDAK_TAHU;
 }
 
-bool transisiValid(Posisi dari, Posisi ke) {
-  return (dari != ke);
+void bacaPosisiDariSwitch() {
+  posisiSekarang = bacaSwitchLangsung();
+  if (posisiSekarang != POS_TIDAK_TAHU) {
+    posisiTerakhir = posisiSekarang;
+  }
+}
+
+void syncPosisiSaatDiam(unsigned long sekarang) {
+  if (statusSekarang != DIAM) {
+    posRawDiam       = posisiSekarang;
+    waktuUbahPosDiam = 0;
+    return;
+  }
+
+  Posisi raw = bacaSwitchLangsung();
+  if (raw == posisiSekarang) {
+    if (raw != POS_TIDAK_TAHU) {
+      posisiTerakhir = raw;
+    }
+    posRawDiam       = raw;
+    waktuUbahPosDiam = 0;
+    return;
+  }
+
+  if (raw != posRawDiam) {
+    posRawDiam       = raw;
+    waktuUbahPosDiam = sekarang;
+  } else if (waktuUbahPosDiam == 0) {
+    waktuUbahPosDiam = sekarang;
+  } else if (sekarang - waktuUbahPosDiam >= SYNC_POS_DEBOUNCE_MS) {
+    posisiSekarang   = raw;
+    if (raw != POS_TIDAK_TAHU) {
+      posisiTerakhir = raw;
+    }
+    waktuUbahPosDiam = 0;
+    Serial.print(F(">> [POS] Sinkron switch fisik -> "));
+    Serial.print(namaPosisi(posisiSekarang));
+    if (posisiSekarang == POS_TIDAK_TAHU && posisiTerakhir != POS_TIDAK_TAHU) {
+      Serial.print(F(" (terakhir: "));
+      Serial.print(namaPosisiPendek(posisiTerakhir));
+      Serial.print(F(")"));
+    }
+    Serial.println();
+  }
 }
 
 bool targetKena() {
@@ -398,27 +859,30 @@ bool targetKena() {
 // ================= KONTROL MOTOR DC L298N =================
 void setMotorL298N(ArahPutar arah) {
   arahAktif = arah;
+  uint8_t pwmPakai = kickstartB ? PWM_KICKSTART : pwmTargetAktif(arah);
+
   switch (arah) {
-    case ARAH_KE_L: // Putar menuju sisi L (Kiri)
+    case ARAH_KE_L:
       digitalWrite(MOTOR_IN1, HIGH);
       digitalWrite(MOTOR_IN2, LOW);
-      analogWrite(MOTOR_ENA, pwmMotor);
+      analogWrite(MOTOR_ENA, pwmPakai);
       break;
 
-    case ARAH_KE_B: // Putar menuju sisi B (Kanan)
+    case ARAH_KE_B:
       digitalWrite(MOTOR_IN1, LOW);
       digitalWrite(MOTOR_IN2, HIGH);
-      analogWrite(MOTOR_ENA, pwmMotor);
+      analogWrite(MOTOR_ENA, pwmPakai);
       break;
 
-    case ARAH_REM:  // Rem elektronik instan (kunci kedua kutub motor)
+    case ARAH_REM:
       digitalWrite(MOTOR_IN1, HIGH);
       digitalWrite(MOTOR_IN2, HIGH);
       analogWrite(MOTOR_ENA, 255);
       break;
 
-    case ARAH_STOP: // Bebas / Mati total
+    case ARAH_STOP:
     default:
+      kickstartB = false;
       digitalWrite(MOTOR_IN1, LOW);
       digitalWrite(MOTOR_IN2, LOW);
       analogWrite(MOTOR_ENA, 0);
@@ -432,19 +896,22 @@ void matikanDinamo() {
 }
 
 void mulaiRemMotor() {
+  kickstartB = false;
   setMotorL298N(ARAH_REM);
   waktuMulaiRem  = millis();
   statusSekarang = REM;
 }
 
 ArahPutar tentukanArah(Posisi dari, Posisi ke) {
-  // Susunan fisik: [ SW_L ] <---> [ SW_V ] <---> [ SW_B ]
   if (ke == POS_L) return ARAH_KE_L;
   if (ke == POS_B) return ARAH_KE_B;
   if (ke == POS_V) {
-    if (dari == POS_L) return ARAH_KE_B; // Dari L (kiri) balik ke V (tengah) -> arah kanan
-    if (dari == POS_B) return ARAH_KE_L; // Dari B (kanan) balik ke V (tengah) -> arah kiri
+    if (dari == POS_L) return ARAH_KE_B;
+    if (dari == POS_B) return ARAH_KE_L;
+    if (cekPotret())   return ARAH_KE_B;
     if (cekBuang())    return ARAH_KE_L;
+    if (posisiTerakhir == POS_L) return ARAH_KE_B;
+    if (posisiTerakhir == POS_B) return ARAH_KE_L;
     return ARAH_KE_L;
   }
   return ARAH_STOP;
@@ -463,41 +930,37 @@ void mulaiGerak(Posisi tujuan) {
   posisiAsal     = posisiSekarang;
   waktuKena      = 0;
   waktuSalah     = 0;
-  sudahLepasAsal = false;
+  kickstartB     = false;
   statusSekarang = JEDA;
   Serial.print(F("\n>> [JEDA] Siap gerak menuju: "));
   Serial.println(namaPosisi(tujuan));
 }
 
-bool perintahGerak(Posisi tujuan) {
-  if (statusSekarang != DIAM) {
-    Serial.println(F(">> [DITOLAK] Dinamo masih sibuk, tunggu sampai DIAM."));
-    return false;
-  }
-  if (!cooldownLewat()) { infoCooldown(); return false; }
-  if (posisiSekarang != POS_TIDAK_TAHU && !transisiValid(posisiSekarang, tujuan)) {
-    Serial.print(F(">> [DITOLAK] Sudah berada di "));
-    Serial.println(namaPosisi(tujuan));
-    return false;
-  }
-  mulaiGerak(tujuan);
+bool pastikanPintuAmanUntukMotor() {
+#if !CEK_SW_PINTU1_MOTOR
   return true;
+#else
+  if (!pintuTertutup) {
+    Serial.println(F(">> [DITOLAK] Pintu 1 masih terbuka (SW_P1 HIGH)! Tutup sampai SW_P1 ditekan, atau set CEK_SW_PINTU1_MOTOR = 0 untuk tes."));
+    return false;
+  }
+  if (!pintuTerkunci) {
+    kunciPintu1();
+    Serial.println(F(">> [MENUNGGU] Pintu 1 sedang dikunci, ulangi perintah dalam 1 dtk."));
+    return false;
+  }
+  if (!servoSiap()) {
+    Serial.println(F(">> [MENUNGGU] Servo pintu 1 masih bergerak."));
+    return false;
+  }
+  return true;
+#endif
 }
 
-// Pengaman arah & batas ujung mekanik untuk Motor DC + L298N (3 Limit Switch: L - V - B)
 bool cekProteksiArah() {
   unsigned long sekarang = millis();
 
-  // Tunggu drum benar-benar lepas dari limit switch posisi asal sebelum cek switch lawan
-  if (!sudahLepasAsal) {
-    if (posisiAsal == POS_L && !cekPotret())      sudahLepasAsal = true;
-    else if (posisiAsal == POS_B && !cekBuang())   sudahLepasAsal = true;
-    else if (posisiAsal == POS_V && !cekStandby()) sudahLepasAsal = true;
-    else if (posisiAsal == POS_TIDAK_TAHU)         sudahLepasAsal = true;
-  }
-
-  // 1. Jika tujuan ke L (kiri), drum TIDAK BOLEH menyentuh SW_B (kanan)
-  if (posisiTarget == POS_L && (posisiAsal != POS_B || sudahLepasAsal)) {
+  if (posisiTarget == POS_L) {
     if (cekBuang()) {
       if (waktuSalah == 0) waktuSalah = sekarang;
       if (sekarang - waktuSalah >= DEBOUNCE_MS) {
@@ -509,20 +972,6 @@ bool cekProteksiArah() {
     }
   }
 
-  // 2. Jika tujuan ke B (kanan), drum TIDAK BOLEH menyentuh SW_L (kiri)
-  if (posisiTarget == POS_B && (posisiAsal != POS_L || sudahLepasAsal)) {
-    if (cekPotret()) {
-      if (waktuSalah == 0) waktuSalah = sekarang;
-      if (sekarang - waktuSalah >= DEBOUNCE_MS) {
-        Serial.println(F(">> [ERROR ARAH] Target B tapi menyentuh SW_L! Tukar kabel OUT1 & OUT2 L298N."));
-        return true;
-      }
-    } else {
-      waktuSalah = 0;
-    }
-  }
-
-  // 3. Jika dari L menuju V, drum TIDAK BOLEH melewati V hingga kena SW_B
   if (posisiAsal == POS_L && posisiTarget == POS_V) {
     if (cekBuang()) {
       if (waktuSalah == 0) waktuSalah = sekarang;
@@ -535,7 +984,6 @@ bool cekProteksiArah() {
     }
   }
 
-  // 4. Jika dari B menuju V, drum TIDAK BOLEH melewati V hingga kena SW_L
   if (posisiAsal == POS_B && posisiTarget == POS_V) {
     if (cekPotret()) {
       if (waktuSalah == 0) waktuSalah = sekarang;
@@ -548,23 +996,28 @@ bool cekProteksiArah() {
     }
   }
 
-  // 5. Homing dari posisi tidak diketahui ke V: jika menyentuh ujung L atau B, otomatis balik arah ke V!
   if (posisiAsal == POS_TIDAK_TAHU && posisiTarget == POS_V) {
     if (arahAktif == ARAH_KE_L && cekPotret()) {
       if (waktuSalah == 0) waktuSalah = sekarang;
       if (sekarang - waktuSalah >= DEBOUNCE_MS) {
-        waktuSalah = 0;
-        posisiAsal = POS_L;
+        waktuSalah      = 0;
+        posisiAsal      = POS_L;
+        posisiTerakhir  = POS_L;
+        kickstartB      = false;
+        waktuMulaiGerak = sekarang;
         setMotorL298N(ARAH_KE_B);
         Serial.println(F(">> [HOMING] Menyentuh SW_L, balik arah kanan menuju SW_V..."));
       }
     } else if (arahAktif == ARAH_KE_B && cekBuang()) {
       if (waktuSalah == 0) waktuSalah = sekarang;
       if (sekarang - waktuSalah >= DEBOUNCE_MS) {
-        waktuSalah = 0;
-        posisiAsal = POS_B;
+        waktuSalah      = 0;
+        posisiAsal      = POS_B;
+        posisiTerakhir  = POS_B;
+        kickstartB      = true;
+        waktuMulaiGerak = sekarang;
         setMotorL298N(ARAH_KE_L);
-        Serial.println(F(">> [HOMING] Menyentuh SW_B, balik arah kiri menuju SW_V..."));
+        Serial.println(F(">> [HOMING] Menyentuh SW_B, balik arah kiri (torsi tinggi) menuju SW_V..."));
       }
     } else {
       waktuSalah = 0;
@@ -577,6 +1030,7 @@ bool cekProteksiArah() {
 void gagalGerak(const __FlashStringHelper* alasan) {
   matikanDinamo();
   statusSekarang = DIAM;
+  botolDiterimaSiapPoin = false;
   bacaPosisiDariSwitch();
   Serial.println(alasan);
   sesi = SESI_ERROR;
@@ -584,35 +1038,66 @@ void gagalGerak(const __FlashStringHelper* alasan) {
 }
 
 void stopTotal() {
-  bool aktif = (statusSekarang != DIAM) || (sesi == SESI_CEK_IR) || (sesi == SESI_TUNGGU_CAM);
+  bool aktif = (statusSekarang != DIAM) || (sesi == SESI_CEK_US) ||
+               (sesi == SESI_TUNGGU_CAM) || (sesi == SESI_MENGUNCI_PINTU) ||
+               (sesi == SESI_KE_V_VERIF) || (sesi == SESI_VERIF_V);
   matikanDinamo();
   statusSekarang = DIAM;
+  botolDiterimaSiapPoin = false;
   bacaPosisiDariSwitch();
   Serial.println(F("\n>> [STOP] Motor dimatikan."));
   if (aktif) {
     sesi = SESI_ERROR;
-    Serial.println(F("   Alur dihentikan. Ketik 'v' untuk homing."));
+    Serial.println(F("   Alur dihentikan. Pastikan pintu tertutup lalu ketik 'v' untuk homing."));
   }
 }
 
-void aturPwmMotor(int nilai) {
+void aturPwmMotor(String arg) {
+  if (!isAngkaValid(arg)) {
+    Serial.print(F(">> [DITOLAK] Format: pwm <"));
+    Serial.print(PWM_MIN); Serial.print(F("-")); Serial.print(PWM_MAX);
+    Serial.println(F(">, contoh: pwm 140"));
+    return;
+  }
+  int nilai = arg.toInt();
   if (nilai < PWM_MIN || nilai > PWM_MAX) {
     Serial.print(F(">> [DITOLAK] Nilai PWM harus antara "));
-    Serial.print(PWM_MIN);
-    Serial.print(F(" - "));
-    Serial.println(PWM_MAX);
+    Serial.print(PWM_MIN); Serial.print(F(" - ")); Serial.println(PWM_MAX);
     return;
   }
   pwmMotor = (uint8_t)nilai;
   prefs.begin("rvm", false);
   prefs.putUChar("pwm", pwmMotor);
   prefs.end();
-  if (statusSekarang == GERAK) {
+  if (statusSekarang == GERAK && !butuhTorsiB(arahAktif) && !kickstartB) {
     analogWrite(MOTOR_ENA, pwmMotor);
   }
-  Serial.print(F(">> [PWM] Kecepatan motor DC diset ke "));
-  Serial.print(pwmMotor);
-  Serial.println(F("/255 (tersimpan)."));
+  Serial.print(F(">> [PWM] Kecepatan normal motor DC diset ke "));
+  Serial.print(pwmMotor); Serial.println(F("/255 (tersimpan)."));
+}
+
+void aturPwmDariB(String arg) {
+  if (!isAngkaValid(arg)) {
+    Serial.print(F(">> [DITOLAK] Format: pwmb <"));
+    Serial.print(PWM_MIN); Serial.print(F("-")); Serial.print(PWM_MAX);
+    Serial.println(F(">, contoh: pwmb 230"));
+    return;
+  }
+  int nilai = arg.toInt();
+  if (nilai < PWM_MIN || nilai > PWM_MAX) {
+    Serial.print(F(">> [DITOLAK] Nilai PWM harus antara "));
+    Serial.print(PWM_MIN); Serial.print(F(" - ")); Serial.println(PWM_MAX);
+    return;
+  }
+  pwmDariB = (uint8_t)nilai;
+  prefs.begin("rvm", false);
+  prefs.putUChar("pwmb", pwmDariB);
+  prefs.end();
+  if (statusSekarang == GERAK && butuhTorsiB(arahAktif) && !kickstartB) {
+    analogWrite(MOTOR_ENA, pwmDariB);
+  }
+  Serial.print(F(">> [PWMB] Torsi/PWM angkat dari B diset ke "));
+  Serial.print(pwmDariB); Serial.println(F("/255 (tersimpan)."));
 }
 
 // ================= LOAD CELL: SAMPLING & VALIDASI =================
@@ -649,7 +1134,7 @@ bool bacaBeratG(float &g, float &selisihG) {
 }
 
 void tareDariBuffer(float rataRaw, bool simpan) {
-  long offsetBaru = scale.get_offset() + (long)rataRaw;
+  long offsetBaru = scale.get_offset() + (long)roundf(rataRaw);
   scale.set_offset(offsetBaru);
   sudahTare = true;
   resetBuffer();
@@ -666,8 +1151,9 @@ bool siapTimbang() {
     return false;
   }
   if (statusSekarang != DIAM || posisiSekarang != POS_TIMBANG) {
-    Serial.print(F(">> [DITOLAK] Drum harus DIAM di posisi "));
-    Serial.println(namaPosisi(POS_TIMBANG));
+    Serial.print(F(">> [DITOLAK] Drum harus DIAM dan menekan SW_V ("));
+    Serial.print(namaPosisi(POS_TIMBANG));
+    Serial.println(F(")."));
     return false;
   }
   if (millis() - waktuBerhenti < SETTLE_MS) {
@@ -677,16 +1163,66 @@ bool siapTimbang() {
   return true;
 }
 
-bool ambilRataStabilRaw(float &rata) {
-  float selisih;
-  if (!statistikBuffer(rata, selisih)) {
-    Serial.println(F(">> [BELUM SIAP] Sampel belum penuh, ulangi 1-2 dtk lagi."));
-    return false;
+bool ambilRataKalibrasiRaw(float &rata) {
+  if (!hxOK) return false;
+  Serial.println(F(">> [SAMPLING] Mengambil 30 sampel presisi (~3 dtk, jeda request WiFi), jangan sentuh mesin..."));
+
+  float arr[JUMLAH_SAMPEL_KAL];
+  bool ok = true;
+  sedangSamplingKal = true;
+
+  for (byte i = 0; i < JUMLAH_SAMPEL_KAL; i++) {
+    unsigned long t0 = millis();
+    while (!scale.is_ready()) {
+      updatePintu1(millis());
+      yield();
+      if (millis() - t0 > 500) {
+        Serial.println(F(">> [DITOLAK] HX711 timeout saat pengambilan sampel."));
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
+    arr[i] = scale.get_value(1);
+    updatePintu1(millis());
   }
-  if (selisih > TOLERANSI_STABIL_RAW) {
-    Serial.print(F(">> [TIDAK STABIL] Selisih sampel = "));
-    Serial.print(selisih, 0);
-    Serial.println(F(". Tunggu diam / cek kabel & dudukan."));
+
+  sedangSamplingKal = false;
+  if (!ok) return false;
+
+  for (byte i = 1; i < JUMLAH_SAMPEL_KAL; i++) {
+    float key = arr[i];
+    int j = i - 1;
+    while (j >= 0 && arr[j] > key) {
+      arr[j + 1] = arr[j];
+      j--;
+    }
+    arr[j + 1] = key;
+  }
+
+  const byte awal  = TRIM_KAL;
+  const byte akhir = JUMLAH_SAMPEL_KAL - TRIM_KAL;
+  float jml = 0;
+  for (byte i = awal; i < akhir; i++) {
+    jml += arr[i];
+  }
+  rata = jml / (akhir - awal);
+
+  float selisihSemua = arr[JUMLAH_SAMPEL_KAL - 1] - arr[0];
+  float selisihInti  = arr[akhir - 1] - arr[awal];
+
+  Serial.print(F(">> [INFO SAMPEL] raw=")); Serial.print(rata, 0);
+  Serial.print(F(" | selisih semua="));    Serial.print(selisihSemua, 0);
+  Serial.print(F(" | selisih 20 inti="));  Serial.print(selisihInti, 0);
+  Serial.print(F(" (~"));                  Serial.print(selisihInti / fabs(calibration_factor), 2);
+  Serial.println(F(" g)"));
+
+  if (selisihInti > TOLERANSI_KAL_RAW) {
+    Serial.print(F(">> [TIDAK STABIL] Selisih 20 sampel inti = "));
+    Serial.print(selisihInti, 0);
+    Serial.print(F(" raw (~"));
+    Serial.print(selisihInti / fabs(calibration_factor), 2);
+    Serial.println(F(" g). Pastikan diam & ulangi."));
     return false;
   }
   return true;
@@ -699,23 +1235,41 @@ void cekTimbangan() {
     Serial.println(F(">> [CEK] HX711 belum siap / sampel belum penuh / data basi."));
     return;
   }
-  Serial.print(F(">> [CEK] raw="));   Serial.print(rata, 0);
-  Serial.print(F(" | selisih="));     Serial.print(selisih, 0);
-  Serial.print(F(" | gram="));        Serial.print(rata / calibration_factor, 1);
-  Serial.print(F(" | tare="));        Serial.print(sudahTare ? F("sudah") : F("BELUM"));
-  Serial.print(F(" | kal="));         Serial.print(sudahKal ? F("sudah") : F("BELUM"));
-  Serial.print(F(" | faktor="));      Serial.println(calibration_factor, 2);
+  float gram = rata / calibration_factor;
+  float selG = selisih / fabs(calibration_factor);
+  Serial.print(F(">> [CEK] gram="));    Serial.print(gram, 2);
+  Serial.print(F(" g | raw="));       Serial.print(rata, 0);
+  Serial.print(F(" | offset="));    Serial.print(scale.get_offset());
+  Serial.print(F(" | noise="));     Serial.print(selisih, 0);
+  Serial.print(F(" ("));            Serial.print(selG, 2);
+  Serial.print(F("g) | tare="));    Serial.print(sudahTare ? F("sudah") : F("BELUM"));
+  Serial.print(F(" | kal="));     Serial.print(sudahKal ? F("sudah") : F("BELUM"));
+  Serial.print(F(" | faktor="));  Serial.println(calibration_factor, 2);
 }
 
 void masukKalibrasi() {
-  bool sesiOK = (sesi == SESI_BUTUH_KAL || sesi == SESI_PENDINGIN || sesi == SESI_SIAP);
-  if (!sesiOK || statusSekarang != DIAM || posisiSekarang != POS_V) {
-    Serial.println(F(">> [DITOLAK] Mode kalibrasi hanya saat drum DIAM di V dan belum ada proses botol."));
+  if (sesi == SESI_KALIBRASI) {
+    Serial.println(F(">> [INFO] Sudah di MODE KALIBRASI. Langsung ketik 'tare', 'cal <gram>', atau 'cek'."));
     return;
   }
-  sesi = SESI_KALIBRASI;
-  Serial.println(F(">> [KALIBRASI] Alur botol dimatikan. Langkah: kosongkan sekat -> 'tare'"));
-  Serial.println(F("   -> taruh beban referensi -> 'cal <gram>' -> angkat beban -> 'selesai'"));
+  bool sesiOK = (sesi == SESI_BUTUH_KAL || sesi == SESI_PENDINGIN || sesi == SESI_SIAP ||
+                 sesi == SESI_TUNGGU_PINTU || sesi == SESI_TOLAK_V ||
+                 sesi == SESI_ERROR || sesi == SESI_MANUAL || sesi == SESI_STABILISASI ||
+                 sesi == SESI_VERIF_V);
+  if (!sesiOK || statusSekarang != DIAM || posisiSekarang != POS_V) {
+    Serial.print(F(">> [DITOLAK] Kalibrasi hanya saat drum DIAM dan menekan SW_V. Status -> Pos="));
+    Serial.print(namaPosisi(posisiSekarang));
+    Serial.print(F(" | Motor=")); Serial.print(namaMotor(statusSekarang));
+    Serial.print(F(" | Sesi="));  Serial.println(namaSesi(sesi));
+    return;
+  }
+  pintuManualBuka       = false;
+  paksaBuang            = false;
+  botolDiterimaSiapPoin = false;
+  sesi                  = SESI_KALIBRASI;
+  bukaPintu1();
+  Serial.println(F(">> [KALIBRASI] Pintu 1 dibuka & auto-lock dimatikan."));
+  Serial.println(F("   Langkah: kosongkan sekat -> 'tare' -> taruh beban (100-200g di tengah) -> 'cal <gram>' -> angkat -> tutup pintu -> 'selesai'"));
 }
 
 void tareManual() {
@@ -725,10 +1279,10 @@ void tareManual() {
   }
   if (!siapTimbang()) return;
   float rata;
-  if (!ambilRataStabilRaw(rata)) return;
+  if (!ambilRataKalibrasiRaw(rata)) return;
   tareDariBuffer(rata, true);
   bootOK = true;
-  Serial.println(F(">> [TARE] Nol tersimpan. Tunggu 2 dtk lalu 'cek', gram harus ~0."));
+  Serial.println(F(">> [TARE] Nol presisi tersimpan. Tunggu 1-2 dtk lalu 'cek', gram harus ~0.00."));
 }
 
 void kalibrasiTimbangan(float gramRef) {
@@ -742,11 +1296,14 @@ void kalibrasiTimbangan(float gramRef) {
     return;
   }
   if (gramRef <= 0) {
-    Serial.println(F(">> [DITOLAK] Format: cal <gram>, contoh: cal 100"));
+    Serial.println(F(">> [DITOLAK] Format: cal <gram>, contoh: cal 113"));
     return;
   }
+  if (gramRef < 50.0f) {
+    Serial.println(F(">> [TIPS] Beban < 50g kurang presisi; disarankan beban 100-200g di tengah sekat."));
+  }
   float rata;
-  if (!ambilRataStabilRaw(rata)) return;
+  if (!ambilRataKalibrasiRaw(rata)) return;
   if (fabs(rata) < MIN_SINYAL_RAW) {
     Serial.println(F(">> [DITOLAK] Sinyal terlalu kecil: beban belum ditaruh / kabel bermasalah."));
     return;
@@ -760,25 +1317,34 @@ void kalibrasiTimbangan(float gramRef) {
   resetBuffer();
   Serial.print(F(">> [KALIBRASI] Faktor = "));
   Serial.print(calibration_factor, 3);
-  Serial.println(F(" (tersimpan). Angkat beban, 'cek' harus ~0 g, lalu 'selesai'."));
+  Serial.println(F(" (tersimpan). Angkat beban, 'cek' harus ~0.00 g, tutup pintu, lalu 'selesai'."));
 }
 
 void keluarKalibrasi() {
   if (sesi != SESI_KALIBRASI) return;
+  if (statusSekarang != DIAM || posisiSekarang != POS_V) {
+    Serial.println(F(">> [DITOLAK] Drum harus DIAM dan menekan SW_V."));
+    return;
+  }
   if (!sudahTare || !sudahKal) {
     Serial.println(F(">> [DITOLAK] Selesaikan 'tare' (kosong) dan 'cal <gram>' dulu."));
+    return;
+  }
+  if (!pintuTertutup) {
+    Serial.println(F(">> [DITOLAK] Tutup pintu 1 sampai SW_P1 ditekan dulu sebelum 'selesai'."));
     return;
   }
   float g, selG;
   if (bacaBeratG(g, selG) && fabs(g) > AMBANG_KOSONG_G) {
     Serial.print(F(">> [DITOLAK] Angkat beban dulu! Timbangan masih terbaca "));
-    Serial.print(g, 1);
-    Serial.println(F(" g."));
+    Serial.print(g, 1); Serial.println(F(" g."));
     return;
   }
+  kunciPintu1();
   sudahRetare = false;
+  sesiTimeoutTerkunci = false;
   sesi = SESI_PENDINGIN;
-  Serial.println(F(">> [KALIBRASI] Selesai. Sekat kosong terverifikasi, alur botol aktif."));
+  Serial.println(F(">> [KALIBRASI] Selesai. Pintu 1 dikunci, alur botol aktif."));
 }
 
 // ================= KOMUNIKASI UART ESP32-CAM =================
@@ -804,18 +1370,39 @@ void prosesPesanKamera(String msg) {
   } else if (msg.startsWith("STATUS:")) {
     Serial.print(F(">> [CAM] "));
     Serial.println(msg.substring(7));
-  } else if (msg == "HASIL:BOTOL") {
+  } else if (msg == "HASIL:BOTOL" || msg == "HASIL:BOTOL_BENING") {
     if (sesi == SESI_TUNGGU_CAM) {
-      Serial.println(F(">> [VERDICT AI] LOLOS! Terkonfirmasi Botol Plastik."));
-      wbPlaySuara(WB_AUDIO_BOTOL_DITERIMA);
-      wbQueueDeposit(beratBotolTerakhir);
-      keputusanAcc();
+      warnaBotolTerakhir = "bening";
+      botolDiterimaSiapPoin = false;
+      Serial.println(F(">> [VERDICT AI] LOLOS (PET Bening)! Kembali ke V untuk timbang ulang..."));
+      sesi = SESI_KE_V_VERIF;
+      mulaiGerak(POS_V);
+    }
+  } else if (msg == "HASIL:BOTOL_BIRU") {
+    if (sesi == SESI_TUNGGU_CAM) {
+      warnaBotolTerakhir = "biru";
+      botolDiterimaSiapPoin = false;
+      Serial.println(F(">> [VERDICT AI] LOLOS (PET Biru)! Kembali ke V untuk timbang ulang..."));
+      sesi = SESI_KE_V_VERIF;
+      mulaiGerak(POS_V);
+    }
+  } else if (msg == "HASIL:HIJAU") {
+    if (sesi == SESI_TUNGGU_CAM) {
+      wbPlaySuara(WB_AUDIO_BUKAN_BOTOL);
+      botolDiterimaSiapPoin = false;
+      keputusanTolak(F("PET hijau ditolak pengepul"));
+    }
+  } else if (msg == "HASIL:TUTUP") {
+    if (sesi == SESI_TUNGGU_CAM) {
+      wbPlaySuara(WB_AUDIO_BUKAN_BOTOL);
+      botolDiterimaSiapPoin = false;
+      keputusanTolak(F("botol masih ada tutup"));
     }
   } else if (msg == "HASIL:BUKAN") {
     if (sesi == SESI_TUNGGU_CAM) {
-      Serial.println(F(">> [VERDICT AI] DITOLAK! Bukan botol plastik, kembalikan ke V."));
       wbPlaySuara(WB_AUDIO_BUKAN_BOTOL);
-      keputusanTolak();
+      botolDiterimaSiapPoin = false;
+      keputusanTolak(F("bukan botol plastik"));
     }
   }
 }
@@ -836,54 +1423,87 @@ void bacaUartCam() {
   }
 }
 
-// ================= ALUR SESI BOTOL =================
+// ================= ALUR SESI BOTOL & PINTU 1 =================
 void gagalSesi(const __FlashStringHelper* alasan) {
+  botolDiterimaSiapPoin = false;
   Serial.print(F(">> [ERROR] "));
   Serial.println(alasan);
-  Serial.println(F("   Cek stoper/mekanik. Ketik 'v' untuk homing."));
+  Serial.println(F("   Cek stoper/mekanik. Pastikan pintu tertutup lalu ketik 'v' untuk homing."));
   sesi = SESI_ERROR;
 }
 
+void masukTungguPintu(unsigned long sekarang) {
+  pintuManualBuka = false;
+  bukaPintu1();
+  pintuPernahDibuka            = !pintuTertutup;
+  tundaKunciKarenaTerbuka      = false;
+  pesanTundaTercetak           = false;
+  lanjutTimbangSetelahKunci    = false;
+  lanjutPaksaBuangSetelahKunci = false;
+  waktuMulaiTungguPintu        = sekarang;
+  sesi                         = SESI_TUNGGU_PINTU;
+}
+
 void tolakDiV(const __FlashStringHelper* alasan) {
+  pintuManualBuka       = false;
+  botolDiterimaSiapPoin = false;
   Serial.print(F(">> [TOLAK] Botol ditolak: "));
   Serial.println(alasan);
-  Serial.println(F("   Silakan ambil kembali botol Anda."));
-  sesi       = SESI_TOLAK_V;
-  waktuTolak = millis();
+  Serial.println(F("   Pintu 1 dibuka. Silakan ambil / ganti botol lalu tutup pintu."));
+  bukaPintu1();
+  pintuPernahDibuka            = !pintuTertutup;
+  tundaKunciKarenaTerbuka      = false;
+  pesanTundaTercetak           = false;
+  lanjutTimbangSetelahKunci    = false;
+  lanjutPaksaBuangSetelahKunci = false;
+  waktuTolak                   = millis();
+  sesi                         = SESI_TOLAK_V;
 }
 
 void verdictBerat(float g) {
-  Serial.print(F(">> [BERAT] "));
+  Serial.print(F(">> [BERAT AWAL] "));
   Serial.print(g, 1);
   Serial.println(F(" g (stabil)"));
-  if (g < BERAT_MIN_G) {
+
+  if (g < BERAT_600_MIN_G) {
     wbPlaySuara(WB_AUDIO_TERLALU_RINGAN);
-    tolakDiV(F("terlalu ringan (< 5g)"));
-  } else if (g > BERAT_MAX_G) {
+    tolakDiV(F("terlalu ringan (< 14g)"));
+  } else if (g > BERAT_OVER_G) {
     wbPlaySuara(WB_AUDIO_TERLALU_BERAT);
-    tolakDiV(F("terlalu berat (> 50g, terindikasi cairan/benda asing)"));
+    tolakDiV(F("berat over (> 50g, benda asing)"));
+  } else if (g > BERAT_1500_MAX_G) {
+    wbPlaySuara(WB_AUDIO_TERLALU_BERAT);
+    tolakDiV(F("berat berlebih (> 35g, terindikasi air/tutup)"));
+  } else if (!beratValidExcel(g)) {
+    wbPlaySuara(WB_AUDIO_TERLALU_RINGAN);
+    tolakDiV(F("di luar toleransi (harus 14-18g atau 25-35g)"));
   } else {
+    beratBotolAwal     = g;
     beratBotolTerakhir = g;
-    Serial.println(F(">> [LOLOS] Berat OK, drum bergerak ke L."));
+    Serial.println(F(">> [LOLOS V] Berat awal OK & disimpan. Drum bergerak ke L (Ultrasonic + CAM)..."));
     sesi = SESI_KE_L;
     mulaiGerak(POS_L);
   }
 }
 
 void keputusanAcc() {
-  Serial.println(F(">> [ACC] Lanjut buang ke B (melewati V), lalu otomatis balik ke V."));
+  Serial.println(F(">> [ACC] Lanjut buang ke B, lalu otomatis balik ke V."));
   sesi = SESI_KE_B;
   mulaiGerak(POS_B);
 }
 
-void keputusanTolak() {
-  Serial.println(F(">> [TOLAK] Botol dikembalikan ke V."));
+void keputusanTolak(const __FlashStringHelper* alasan) {
+  alasanTolakTerakhir   = alasan;
+  botolDiterimaSiapPoin = false;
+  Serial.print(F(">> [TOLAK] "));
+  Serial.print(alasan);
+  Serial.println(F(" -> Botol dikembalikan ke V."));
   sesi = SESI_KE_V_TOLAK;
   mulaiGerak(POS_V);
 }
 
 bool bolehKeputusan() {
-  bool diPosisiL = (sesi == SESI_KEPUTUSAN || sesi == SESI_CEK_IR || sesi == SESI_TUNGGU_CAM ||
+  bool diPosisiL = (sesi == SESI_KEPUTUSAN || sesi == SESI_CEK_US || sesi == SESI_TUNGGU_CAM ||
                     (sesi == SESI_MANUAL && posisiSekarang == POS_L));
   if (!diPosisiL) {
     Serial.println(F(">> [DITOLAK] Tidak ada botol yang menunggu keputusan di L."));
@@ -897,8 +1517,8 @@ bool bolehKeputusan() {
   return true;
 }
 
-void perintahAcc()   { if (bolehKeputusan()) keputusanAcc(); }
-void perintahTolak() { if (bolehKeputusan()) keputusanTolak(); }
+void perintahAcc()   { if (bolehKeputusan()) { botolDiterimaSiapPoin = false; keputusanAcc(); } }
+void perintahTolak() { if (bolehKeputusan()) keputusanTolak(F("ditolak manual")); }
 
 // ---- PERINTAH GERAK MANUAL: v (SW_V), l (SW_L), b (SW_B) ----
 void perintahKeV() {
@@ -906,9 +1526,11 @@ void perintahKeV() {
     Serial.println(F(">> [DITOLAK] Dinamo masih sibuk."));
     return;
   }
+  if (!pastikanPintuAmanUntukMotor()) return;
   bacaPosisiDariSwitch();
   if (posisiSekarang == POS_V) {
     if (sesi == SESI_ERROR || sesi == SESI_MANUAL) {
+      sesiTimeoutTerkunci = false;
       sesi = (hxOK && sudahKal && sudahTare) ? SESI_PENDINGIN : SESI_BUTUH_KAL;
     }
     Serial.println(F(">> [POSISI] Sudah di SW_V (Standby)."));
@@ -916,6 +1538,7 @@ void perintahKeV() {
   }
   if (sesi != SESI_ERROR && !cooldownLewat()) { infoCooldown(); return; }
   paksaBuang = false;
+  botolDiterimaSiapPoin = false;
   sesi = SESI_HOMING;
   mulaiGerak(POS_V);
 }
@@ -925,6 +1548,7 @@ void perintahKeL() {
     Serial.println(F(">> [DITOLAK] Dinamo masih sibuk."));
     return;
   }
+  if (!pastikanPintuAmanUntukMotor()) return;
   if (!cooldownLewat()) { infoCooldown(); return; }
   bacaPosisiDariSwitch();
   if (posisiSekarang == POS_L) {
@@ -932,6 +1556,7 @@ void perintahKeL() {
     return;
   }
   paksaBuang = false;
+  botolDiterimaSiapPoin = false;
   sesi = SESI_MANUAL;
   mulaiGerak(POS_L);
 }
@@ -941,6 +1566,7 @@ void perintahKeB() {
     Serial.println(F(">> [DITOLAK] Dinamo masih sibuk."));
     return;
   }
+  if (!pastikanPintuAmanUntukMotor()) return;
   if (!cooldownLewat()) { infoCooldown(); return; }
   bacaPosisiDariSwitch();
   if (posisiSekarang == POS_B) {
@@ -948,6 +1574,7 @@ void perintahKeB() {
     return;
   }
   paksaBuang = false;
+  botolDiterimaSiapPoin = false;
   sesi = SESI_MANUAL;
   mulaiGerak(POS_B);
 }
@@ -961,6 +1588,7 @@ void prosesSesi(unsigned long sekarang) {
     case SESI_HOMING:
       if (statusSekarang == DIAM) {
         if (posisiSekarang == POS_V) {
+          sesiTimeoutTerkunci = false;
           sesi = (hxOK && sudahKal && sudahTare) ? SESI_PENDINGIN : SESI_BUTUH_KAL;
           Serial.println(F(">> [HOMING] Sampai di V."));
         } else {
@@ -970,25 +1598,46 @@ void prosesSesi(unsigned long sekarang) {
       break;
 
     case SESI_MANUAL:
-      // Drum diam di posisi target L atau B; ketik 'v' untuk kembali ke Standby
       break;
 
     case SESI_PENDINGIN:
-      if (statusSekarang == DIAM && posisiSekarang == POS_V && cooldownLewat()) {
-        sesi        = SESI_SIAP;
-        sudahRetare = false;
+      if (statusSekarang == DIAM && cooldownLewat() && servoSiap()) {
+        if (posisiSekarang == POS_V) {
+          sesi               = SESI_SIAP;
+          sudahRetare        = false;
+          pesanTundaTercetak = false;
+        } else {
+          gagalSesi(F("Drum tidak berada di SW_V setelah berhenti"));
+        }
       }
       break;
 
     case SESI_SIAP:
+      if (!sesiUserAktif) {
+        sesiTimeoutTerkunci = false;
+      }
+
+      if (sampahPenuh) {
+        if (pintuTertutup && !pintuTerkunci && !pintuManualBuka) {
+          kunciPintu1();
+        }
+        if (!pesanPenuhTercetak) {
+          pesanPenuhTercetak = true;
+          Serial.println(F(">> [BLOKIR] Tempat sampah PENUH! Sesi baru ditahan sampai dikosongkan."));
+        }
+        break;
+      }
+
       if (!beratOK) break;
+
       if (stabil && fabs(g) <= AMBANG_KOSONG_G) {
         if (!sudahRetare || (sekarang - waktuRetare >= INTERVAL_RETARE_MS)) {
           tareDariBuffer(g * calibration_factor, false);
           sudahRetare = true;
           bootOK      = true;
           waktuRetare = sekarang;
-          Serial.println(F(">> [SIAP] Sekat kosong & di-nol-kan. Silakan masukkan botol."));
+          Serial.println(F(">> [SIAP] Sekat kosong & di-nol-kan."));
+          break;
         }
       } else if (!bootOK) {
         if (stabil && fabs(g) <= MAX_DRIFT_BOOT_G) {
@@ -997,49 +1646,289 @@ void prosesSesi(unsigned long sekarang) {
           bootOK      = true;
           waktuRetare = sekarang;
           Serial.println(F(">> [BOOT] Drift ringan di-nol-kan otomatis. Mesin siap."));
+          break;
         } else if (stabil) {
           Serial.print(F(">> [PERINGATAN] Beban awal terlalu besar ("));
           Serial.print(g, 1);
           Serial.println(F(" g). Kosongkan sekat, lalu 'kal' -> 'tare' -> 'selesai'."));
           sesi = SESI_BUTUH_KAL;
+          break;
         }
-      } else if (g > AMBANG_ADA_BENDA_G) {
-        if (!sesiUserAktif) {
-          tolakDiV(F("scan QR akun di Water Charger dulu"));
-        } else {
+      }
+
+      #if MODE_TES_AUTO_BERAT
+      if (bootOK && statusSekarang == DIAM && posisiSekarang == POS_V && servoSiap()) {
+        if (stabil && g >= AMBANG_ADA_BENDA_G) {
+          #if CEK_SW_PINTU1_MOTOR
+          if (!pintuTertutup) {
+            if (!pesanTundaTercetak) {
+              pesanTundaTercetak = true;
+              Serial.println(F(">> [TES AUTO] Botol terdeteksi, tutup pintu 1 (SW_P1) dulu sebelum gerak."));
+            }
+            break;
+          }
+          if (!pintuTerkunci) {
+            kunciPintu1();
+            lanjutTimbangSetelahKunci = true;
+            pesanTundaTercetak        = false;
+            sesi                      = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [TES AUTO] Botol terdeteksi! Mengunci pintu 1 sebelum timbang..."));
+            break;
+          }
+          #endif
+          pesanTundaTercetak = false;
+          resetBuffer();
           waktuBenda = sekarang;
           sesi       = SESI_STABILISASI;
-          Serial.println(F(">> [DETEKSI] Benda masuk, menunggu berat stabil..."));
+          Serial.println(F(">> [TES AUTO] Botol terdeteksi di V! Lanjut stabilisasi berat awal..."));
+        } else {
+          pesanTundaTercetak = false;
+        }
+      }
+      break;
+      #else
+      if (!sesiUserAktif || sesiTimeoutTerkunci) {
+        if (pintuTertutup && !pintuTerkunci && !pintuManualBuka) {
+          kunciPintu1();
+        }
+        break;
+      }
+
+      if (bootOK && statusSekarang == DIAM && posisiSekarang == POS_V && servoSiap()) {
+        Serial.println(F(">> [USER AKTIF] Membuka pintu 1, silakan masukkan botol."));
+        masukTungguPintu(sekarang);
+      }
+      break;
+      #endif
+
+    case SESI_TUNGGU_PINTU:
+      if (!pintuPernahDibuka && !pintuTertutup) {
+        pintuPernahDibuka = true;
+        Serial.println(F(">> [PINTU 1] Pintu dibuka user. Masukkan botol lalu tutup rapat."));
+      }
+
+      if (!sesiUserAktif && !tundaKunciKarenaTerbuka) {
+        tundaKunciKarenaTerbuka = true;
+        if (!pintuTertutup) {
+          Serial.println(F(">> [SESI HABIS] Pintu masih terbuka, penguncian ditunda sampai pintu ditutup."));
+        }
+      }
+
+      if (!servoSiap()) break;
+
+      if (pintuTertutup) {
+        if (pintuPernahDibuka) {
+          if (kunciPintu1()) {
+            lanjutTimbangSetelahKunci = (!tundaKunciKarenaTerbuka && sesiUserAktif);
+            if (!lanjutTimbangSetelahKunci) {
+              sesiTimeoutTerkunci = true;
+              Serial.println(F(">> [SESI HABIS] Pintu ditutup & dikunci. Scan QR lagi untuk lanjut."));
+            } else {
+              Serial.println(F(">> [PINTU 1] Switch pintu ditekan! Mengunci sebelum hitung berat..."));
+            }
+            sesi = SESI_MENGUNCI_PINTU;
+          }
+        } else if (tundaKunciKarenaTerbuka || !sesiUserAktif) {
+          if (kunciPintu1()) {
+            sesiTimeoutTerkunci       = true;
+            lanjutTimbangSetelahKunci = false;
+            sesi                      = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [SESI HABIS] Pintu belum dibuka, grendel dikunci."));
+          }
+        } else if (sekarang - waktuMulaiTungguPintu >= TIMEOUT_TUNGGU_BOTOL_MS) {
+          if (kunciPintu1()) {
+            sesiTimeoutTerkunci       = true;
+            lanjutTimbangSetelahKunci = false;
+            #if KIRIM_STOP_SESI_SERVER
+            wbStopSesiPending = true;
+            #endif
+            sesi = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [TIMEOUT] 35 dtk tanpa botol baru. Pintu 1 dikunci."));
+          }
+        }
+      } else if (!pesanTundaTercetak && (sekarang - waktuMulaiTungguPintu >= TIMEOUT_TUNGGU_BOTOL_MS)) {
+        pesanTundaTercetak = true;
+        Serial.println(F(">> [MENUNGGU] Waktu tunggu lewat, tapi pintu 1 masih terbuka (kunci ditunda)."));
+      }
+      break;
+
+    case SESI_MENGUNCI_PINTU:
+      if (!pintuTertutup) {
+        #if MODE_TES_AUTO_BERAT
+        Serial.println(F(">> [BATAL KUNCI] Pintu terbuka sebelum terkunci penuh, kembali tunggu di SIAP."));
+        bukaPintu1();
+        sesi = SESI_SIAP;
+        #else
+        Serial.println(F(">> [BATAL KUNCI] Pintu terbuka sebelum terkunci penuh, membuka ulang."));
+        bukaPintu1();
+        pintuPernahDibuka = true;
+        sesi = SESI_TUNGGU_PINTU;
+        #endif
+        break;
+      }
+
+      if (servoSiap()) {
+        if (lanjutPaksaBuangSetelahKunci) {
+          lanjutPaksaBuangSetelahKunci = false;
+          paksaBuang = true;
+          botolDiterimaSiapPoin = false;
+          sesi = SESI_KE_L;
+          mulaiGerak(POS_L);
+        } else if (lanjutTimbangSetelahKunci) {
+          lanjutTimbangSetelahKunci = false;
+          resetBuffer();
+          waktuBenda = sekarang;
+          sesi = SESI_STABILISASI;
+          Serial.println(F(">> [PINTU 1] Terkunci! Masuk proses V (hitung berat awal)..."));
+        } else {
+          sesi = SESI_SIAP;
         }
       }
       break;
 
     case SESI_STABILISASI:
       if (sekarang - waktuBenda < SETTLE_MS) break;
-      if (stabil && fabs(g) <= AMBANG_KOSONG_G) {
-        sesi        = SESI_SIAP;
-        sudahRetare = false;
-        Serial.println(F(">> [BATAL] Benda diambil kembali."));
+      if (stabil && g <= AMBANG_KOSONG_G) {
+        #if MODE_TES_AUTO_BERAT
+        Serial.println(F(">> [TES AUTO] Sekat terbaca kosong lagi, kembali ke SIAP."));
+        sesi = SESI_SIAP;
+        #else
+        Serial.println(F(">> [KOSONG] Pintu ditutup tanpa botol. Membuka ulang pintu 1..."));
+        if (sesiUserAktif) {
+          masukTungguPintu(sekarang);
+        } else {
+          sesi = SESI_SIAP;
+        }
+        #endif
       } else if (stabil) {
         verdictBerat(g);
       } else if (sekarang - waktuBenda >= TIMEOUT_STABIL_MS) {
-        tolakDiV(F("berat tidak stabil (bergoyang / ada cairan?)"));
+        tolakDiV(F("berat awal tidak stabil (bergoyang / ada cairan?)"));
+      }
+      break;
+
+    case SESI_KE_V_VERIF:
+      if (statusSekarang == DIAM) {
+        if (posisiSekarang == POS_V) {
+          resetBuffer();
+          waktuBenda = sekarang;
+          sesi = SESI_VERIF_V;
+          Serial.println(F(">> [VERIF V] Sampai di V, melakukan timbang ulang untuk verifikasi..."));
+        } else {
+          gagalSesi(F("Gagal kembali ke V untuk verifikasi berat"));
+        }
+      }
+      break;
+
+    case SESI_VERIF_V:
+      if (sekarang - waktuBenda < SETTLE_MS) break;
+      if (stabil) {
+        float selisihAwal = fabs(g - beratBotolAwal);
+        Serial.print(F(">> [BERAT ULANG] ")); Serial.print(g, 1);
+        Serial.print(F(" g | Awal: "));       Serial.print(beratBotolAwal, 1);
+        Serial.print(F(" g | Selisih: "));    Serial.print(selisihAwal, 1);
+        Serial.println(F(" g"));
+
+        if (!beratValidExcel(g)) {
+          wbPlaySuara(WB_AUDIO_TERLALU_BERAT);
+          tolakDiV(F("berat ulang di luar toleransi Excel (14-18g / 25-35g)"));
+        } else if (selisihAwal > TOLERANSI_VERIF_G) {
+          wbPlaySuara(WB_AUDIO_TERLALU_BERAT);
+          tolakDiV(F("selisih berat awal vs ulang > 2g (indikasi tidak konsisten / cairan)"));
+        } else {
+          beratBotolTerakhir = g;
+          botolDiterimaSiapPoin = true;
+          wbPlaySuara(WB_AUDIO_BOTOL_DITERIMA);
+          Serial.println(F(">> [VERIF LOLOS] Berat konsisten & valid! Lanjut buang ke B..."));
+          keputusanAcc();
+        }
+      } else if (sekarang - waktuBenda >= TIMEOUT_STABIL_MS) {
+        tolakDiV(F("berat ulang di V tidak stabil"));
       }
       break;
 
     case SESI_TOLAK_V:
-      if (!cooldownLewat()) break;
-      if (stabil && fabs(g) <= AMBANG_KOSONG_G) {
-        Serial.println(F(">> [OK] Botol sudah diambil user."));
-        sesi        = SESI_SIAP;
-        sudahRetare = false;
-      } else if (sekarang - waktuTolak >= TIMEOUT_AMBIL_MS) {
-        Serial.println(F(">> [PAKSA BUANG] Tidak diambil, buang ke tong (skip validasi L)."));
-        paksaBuang = true;
-        sesi       = SESI_KE_L;
-        mulaiGerak(POS_L);
+      #if MODE_TES_AUTO_BERAT
+      if (!servoSiap()) break;
+      if (stabil && g <= AMBANG_KOSONG_G) {
+        #if CEK_SW_PINTU1_MOTOR
+        if (pintuTertutup) {
+          if (kunciPintu1()) {
+            lanjutTimbangSetelahKunci = false;
+            pesanTundaTercetak        = false;
+            sesi                      = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [TES AUTO] Botol diambil & pintu tertutup. Mengunci lalu siap tes lagi..."));
+          }
+        } else if (!pesanTundaTercetak) {
+          pesanTundaTercetak = true;
+          Serial.println(F(">> [TES AUTO] Botol sudah diambil. Tutup pintu 1 (SW_P1) agar siap tes lagi."));
+        }
+        #else
+        pesanTundaTercetak = false;
+        sesi               = SESI_PENDINGIN;
+        Serial.println(F(">> [TES AUTO] Botol diambil, siap tes berikutnya."));
+        #endif
       }
       break;
+      #else
+      if (!pintuPernahDibuka && !pintuTertutup) {
+        pintuPernahDibuka = true;
+        Serial.println(F(">> [PINTU 1] Pintu dibuka user. Ambil / ganti botol lalu tutup rapat."));
+      }
+
+      if (!sesiUserAktif && !tundaKunciKarenaTerbuka) {
+        tundaKunciKarenaTerbuka = true;
+        if (!pintuTertutup) {
+          Serial.println(F(">> [SESI HABIS] Pintu masih terbuka, kunci ditunda sampai pintu ditutup."));
+        }
+      }
+
+      if (!servoSiap()) break;
+
+      if (pintuTertutup) {
+        if (pintuPernahDibuka) {
+          if (kunciPintu1()) {
+            lanjutTimbangSetelahKunci = (!tundaKunciKarenaTerbuka && sesiUserAktif);
+            if (!lanjutTimbangSetelahKunci) {
+              sesiTimeoutTerkunci = true;
+            }
+            sesi = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [PINTU 1] Ditutup kembali! Mengunci lalu cek berat ulang..."));
+          }
+        } else if (tundaKunciKarenaTerbuka || !sesiUserAktif) {
+          if (kunciPintu1()) {
+            sesiTimeoutTerkunci       = true;
+            lanjutTimbangSetelahKunci = false;
+            sesi                      = SESI_MENGUNCI_PINTU;
+          }
+        }
+        #if AKTIFKAN_PAKSA_BUANG
+        else if (sekarang - waktuTolak >= TIMEOUT_AMBIL_MS) {
+          if (kunciPintu1()) {
+            lanjutPaksaBuangSetelahKunci = true;
+            sesi = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [PAKSA BUANG] Botol tidak diambil, mengunci pintu lalu buang (skip L)."));
+          }
+        }
+        #else
+        else if (sekarang - waktuTolak >= TIMEOUT_TUNGGU_BOTOL_MS) {
+          if (kunciPintu1()) {
+            sesiTimeoutTerkunci       = true;
+            lanjutTimbangSetelahKunci = false;
+            #if KIRIM_STOP_SESI_SERVER
+            wbStopSesiPending = true;
+            #endif
+            sesi = SESI_MENGUNCI_PINTU;
+            Serial.println(F(">> [TIMEOUT] 35 dtk tidak diambil/diganti. Pintu 1 dikunci."));
+          }
+        }
+        #endif
+      } else if (!pesanTundaTercetak && (sekarang - waktuTolak >= TIMEOUT_TUNGGU_BOTOL_MS)) {
+        pesanTundaTercetak = true;
+        Serial.println(F(">> [MENUNGGU] Pintu 1 masih terbuka, penguncian ditunda sampai pintu ditutup."));
+      }
+      break;
+      #endif
 
     case SESI_KE_L:
       if (statusSekarang == DIAM) {
@@ -1048,10 +1937,11 @@ void prosesSesi(unsigned long sekarang) {
             sesi = SESI_KEPUTUSAN;
             Serial.println(F(">> [L] Mode paksa buang, lanjut otomatis setelah lock."));
           } else {
-            sesi            = SESI_CEK_IR;
-            waktuMulaiIR    = sekarang;
-            waktuDebounceIR = 0;
-            Serial.println(F(">> [L] Sampai di posisi potret. Menunggu sensor Infrared..."));
+            sesi            = SESI_CEK_US;
+            waktuMulaiUS    = sekarang;
+            waktuDebounceUS = 0;
+            waktuBacaUS     = 0;
+            Serial.println(F(">> [L] Sampai di posisi potret. Lampu kamera ON, cek sensor Ultrasonic (> 39 cm)..."));
           }
         } else {
           gagalSesi(F("Gagal sampai di L"));
@@ -1059,22 +1949,30 @@ void prosesSesi(unsigned long sekarang) {
       }
       break;
 
-    case SESI_CEK_IR:
+    case SESI_CEK_US:
       if (!cooldownLewat()) break;
 
-      if (cekIR()) {
-        if (waktuDebounceIR == 0) waktuDebounceIR = sekarang;
-        if (sekarang - waktuDebounceIR >= IR_DEBOUNCE_MS) {
-          Serial.println(F(">> [IR] Objek terdeteksi di depan kamera!"));
+      if (waktuBacaUS == 0 || (sekarang - waktuBacaUS >= US_READ_INTERVAL_MS)) {
+        waktuBacaUS = sekarang;
+        jarakUSTerakhirCm = bacaJarakUltrasonicCm();
+      }
+
+      if (jarakUSTerakhirCm > US_JARAK_BOTOL_MIN_CM) {
+        if (waktuDebounceUS == 0) waktuDebounceUS = sekarang;
+        if (sekarang - waktuDebounceUS >= US_DEBOUNCE_MS) {
+          Serial.print(F(">> [ULTRASONIC] Lolos! Jarak = "));
+          Serial.print(jarakUSTerakhirCm, 1);
+          Serial.println(F(" cm (> 39 cm). Lanjut ESP32-CAM..."));
           camAckDiterima = false;
+          waktuMulaiCam  = sekarang;
           sesi           = SESI_TUNGGU_CAM;
           kirimPerintahKamera();
         }
       } else {
-        waktuDebounceIR = 0;
-        if (sekarang - waktuMulaiIR >= TIMEOUT_IR_MS) {
-          Serial.println(F(">> [IR TIMEOUT] Objek tidak terdeteksi di L, kembalikan ke V."));
-          keputusanTolak();
+        waktuDebounceUS = 0;
+        if (sekarang - waktuMulaiUS >= TIMEOUT_US_MS) {
+          wbPlaySuara(WB_AUDIO_BUKAN_BOTOL);
+          keputusanTolak(F("Ultrasonic timeout di L (jarak tidak > 39 cm)"));
         }
       }
       break;
@@ -1084,17 +1982,25 @@ void prosesSesi(unsigned long sekarang) {
         Serial.println(F(">> [RETRY UART] Belum ada balasan dari ESP32-CAM, kirim ulang..."));
         kirimPerintahKamera();
       }
+      if (sekarang - waktuMulaiCam >= TIMEOUT_CAM_HASIL_MS) {
+        keputusanTolak(F("ESP32-CAM timeout (tidak kirim hasil dalam 25 dtk)"));
+      }
       break;
 
     case SESI_KEPUTUSAN:
-      if (paksaBuang && cooldownLewat()) keputusanAcc();
+      if (paksaBuang && cooldownLewat()) {
+        botolDiterimaSiapPoin = false;
+        keputusanAcc();
+      }
       break;
 
     case SESI_KE_B:
       if (statusSekarang == DIAM) {
         if (posisiSekarang == POS_V) {
-          paksaBuang = false;
-          sesi       = SESI_PENDINGIN;
+          paksaBuang            = false;
+          botolDiterimaSiapPoin = false;
+          sudahRetare           = false;
+          sesi                  = SESI_PENDINGIN;
           Serial.println(F(">> [SELESAI] Botol dibuang, drum kembali di V."));
         } else {
           gagalSesi(F("Gagal buang / kembali ke V"));
@@ -1105,9 +2011,7 @@ void prosesSesi(unsigned long sekarang) {
     case SESI_KE_V_TOLAK:
       if (statusSekarang == DIAM) {
         if (posisiSekarang == POS_V) {
-          sesi       = SESI_TOLAK_V;
-          waktuTolak = sekarang;
-          Serial.println(F(">> [DITOLAK] Botol ada di V. Silakan ambil lewat pintu."));
+          tolakDiV(alasanTolakTerakhir ? alasanTolakTerakhir : F("ditolak di posisi L"));
         } else {
           gagalSesi(F("Gagal kembali ke V"));
         }
@@ -1125,13 +2029,52 @@ void setup() {
   pinMode(MOTOR_IN2, OUTPUT);
   setMotorL298N(ARAH_STOP);
 
-  pinMode(SW_STANDBY, INPUT_PULLUP);
-  pinMode(SW_POTRET,  INPUT_PULLUP);
-  pinMode(SW_BUANG,   INPUT_PULLUP);
-  pinMode(IR_PIN,     INPUT_PULLUP);
+  pinMode(SW_STANDBY,    INPUT_PULLUP);
+  pinMode(SW_POTRET,     INPUT_PULLUP);
+  pinMode(SW_BUANG,      INPUT_PULLUP);
+  pinMode(SW_PINTU1_PIN, INPUT_PULLUP);
+  pinMode(IR_PIN,        INPUT_PULLUP);
+
+  pinMode(US_TRIG_PIN, OUTPUT);
+  digitalWrite(US_TRIG_PIN, LOW);
+  pinMode(US_ECHO_PIN, INPUT);
 
   Serial.begin(115200);
   Serial.setTimeout(30);
+
+  prefs.begin("rvm", false);
+  float   kal        = prefs.isKey("cal")   ? prefs.getFloat("cal", 0.0f)                : 0.0f;
+  long    off        = prefs.isKey("off")   ? prefs.getLong("off", 0L)                   : 0L;
+  uint8_t savedPwm   = prefs.isKey("pwm")   ? prefs.getUChar("pwm", PWM_DEFAULT)         : PWM_DEFAULT;
+  uint8_t savedPwmB  = prefs.isKey("pwmb")  ? prefs.getUChar("pwmb", PWM_DARI_B_DEFAULT) : PWM_DARI_B_DEFAULT;
+  uint8_t savedLampu = prefs.isKey("lampu") ? prefs.getUChar("lampu", LAMPU_PWM_DEFAULT) : LAMPU_PWM_DEFAULT;
+  int     savedBuka  = prefs.isKey("buka")  ? prefs.getInt("buka", POSISI_BUKA_DEFAULT)  : POSISI_BUKA_DEFAULT;
+  uint8_t savedTorsi = prefs.isKey("torsi") ? prefs.getUChar("torsi", TORSI_LEPAS_SEMUA) : TORSI_LEPAS_SEMUA;
+  prefs.end();
+
+  sudahKal = (kal != 0.0f && !isnan(kal));
+  if (sudahKal) calibration_factor = kal;
+  if (savedPwm >= PWM_MIN && savedPwm <= PWM_MAX) pwmMotor = savedPwm;
+  if (savedPwmB >= PWM_MIN && savedPwmB <= PWM_MAX) pwmDariB = savedPwmB;
+  pwmLampu = savedLampu;
+  if (savedBuka >= 0 && savedBuka <= 180) posisiBuka = savedBuka;
+  if (savedTorsi <= TORSI_TAHAN_SEMUA) modeTorsiServo = savedTorsi;
+
+  bool lampuOk = ledcAttachChannel(LAMPU_ENB_PIN, LAMPU_PWM_FREQ, LAMPU_PWM_RES_BIT, LAMPU_LEDC_CH);
+  ledcWrite(LAMPU_ENB_PIN, 0);
+  dutyLampuAktual = 0;
+  Serial.println(lampuOk ? F("Lampu L L298N LEDC (ch2/T1 5kHz): OK") : F("Lampu L L298N LEDC: GAGAL"));
+
+  pintuTertutup = cekPintu1Raw();
+  pintuRawLast  = pintuTertutup;
+
+  bool servoOk = ledcAttachChannel(SERVO_PINTU1_PIN, SERVO_PWM_FREQ, SERVO_PWM_RES_BIT, SERVO_LEDC_CH);
+  Serial.println(servoOk ? F("Servo Pintu 1 LEDC (ch6/T3): OK") : F("Servo Pintu 1 LEDC: GAGAL"));
+  if (pintuTertutup) {
+    gerakkanServo(POSISI_KUNCI, true);
+  } else {
+    gerakkanServo(posisiBuka, false);
+  }
 
   Serial2.begin(115200, SERIAL_8N1, CAM_RX_PIN, CAM_TX_PIN);
 
@@ -1149,16 +2092,8 @@ void setup() {
   }
 
   bacaPosisiDariSwitch();
-
-  prefs.begin("rvm", false);
-  float   kal      = prefs.getFloat("cal", 0);
-  long    off      = prefs.getLong("off", 0);
-  uint8_t savedPwm = prefs.getUChar("pwm", PWM_DEFAULT);
-  prefs.end();
-
-  sudahKal = (kal != 0 && !isnan(kal));
-  if (sudahKal) calibration_factor = kal;
-  if (savedPwm >= PWM_MIN && savedPwm <= PWM_MAX) pwmMotor = savedPwm;
+  posRawDiam = posisiSekarang;
+  updateLampuKamera(millis());
 
   scale.begin(HX711_DT, HX711_SCK);
   hxOK = scale.wait_ready_timeout(1000);
@@ -1167,10 +2102,9 @@ void setup() {
     if (off != 0) { scale.set_offset(off); sudahTare = true; }
   }
 
-  // Inisialisasi antrean NVS & koneksi WiFi (Core 0)
   wbPendMutex = xSemaphoreCreateMutex();
   pendPrefs.begin("wblog", false);
-  wbPendingCount = pendPrefs.getUChar("n", 0);
+  wbPendingCount = pendPrefs.isKey("n") ? pendPrefs.getUChar("n", 0) : 0;
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -1180,14 +2114,35 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   xTaskCreatePinnedToCore(wasteBinNetTask, "WBNet", 12288, NULL, 1, NULL, 0);
 
-  Serial.println(F("\n=== RVM AQUAHUB: MOTOR DC L298N + 3-SWITCH (L-V-B) + TIMBANGAN + AI CAM + CLOUD ==="));
-  Serial.println(F("Perintah: v (ke V) | l (ke L) | b (ke B) | acc | tolak | stop | cek | pwm <60-255>"));
-  Serial.println(F("Kalibrasi: kal -> tare -> cal <gram> -> selesai"));
-  Serial.print(F("Kecepatan PWM Motor DC: ")); Serial.println(pwmMotor);
+  Serial.println(F("\n=== RVM AQUAHUB (LOAD CELL + ULTRASONIC + CAM + VERIF V + IR PENUH) ==="));
+  Serial.println(F("Perintah: v | l | b | buka | kunci | setbuka <0-180> | torsi <off|kunci|on>"));
+  Serial.println(F("          lampu <0-255> | lampu | acc | tolak | stop | cek | pwm <60-255> | pwmb <60-255>"));
+  Serial.println(F("Kalibrasi: kal -> tare -> cal <gram> -> tutup pintu -> selesai"));
+  Serial.print(F("Mode Alur Botol: "));
+#if MODE_TES_AUTO_BERAT
+  Serial.println(F("TES AUTO BERAT (V -> L(US+CAM) -> V(verif) -> B tanpa QR)"));
+#else
+  Serial.println(F("PRODUKSI (wajib scan QR + siklus buka/tutup SW_P1)"));
+#endif
   Serial.println(hxOK ? F("HX711: OK") : F("HX711: TIDAK TERDETEKSI (cek wiring)"));
-  Serial.print(F("Posisi awal: "));
-  Serial.println(namaPosisi(posisiSekarang));
+  Serial.print(F("Posisi awal drum: ")); Serial.println(namaPosisi(posisiSekarang));
+  Serial.print(F("Status awal pintu 1 (SW_P1 GPIO 21): "));
+  Serial.println(pintuTertutup ? F("TERTUTUP / LOW (grendel dikunci)") : F("TERBUKA / HIGH (grendel ditahan buka!)"));
 
+#if CEK_SW_PINTU1_MOTOR
+  if (!pintuTertutup) {
+    sesi = SESI_ERROR;
+    Serial.println(F("Peringatan: Pintu 1 terbuka saat boot. Tutup pintu, ketik 'kunci', lalu 'v'."));
+  } else if (posisiSekarang != POS_V) {
+    sesi = SESI_ERROR;
+    Serial.println(F("Posisi awal bukan V. Ketik 'v' untuk homing otomatis ke V."));
+  } else if (hxOK && sudahKal && sudahTare) {
+    sesi = SESI_PENDINGIN;
+  } else {
+    sesi = SESI_BUTUH_KAL;
+    Serial.println(F("Belum kalibrasi / tare. Ketik 'kal' untuk mulai."));
+  }
+#else
   if (posisiSekarang != POS_V) {
     sesi = SESI_ERROR;
     Serial.println(F("Posisi awal bukan V. Ketik 'v' untuk homing otomatis ke V."));
@@ -1197,34 +2152,57 @@ void setup() {
     sesi = SESI_BUTUH_KAL;
     Serial.println(F("Belum kalibrasi / tare. Ketik 'kal' untuk mulai."));
   }
+#endif
 }
 
 // ================= LOOP =================
 void loop() {
   unsigned long sekarang = millis();
 
+  updatePintu1(sekarang);
+  updateStatusPenuhIR(sekarang);
   bacaSampelHX();
   bacaUartCam();
+  syncPosisiSaatDiam(sekarang);
+  updateLampuKamera(sekarang);
 
-  // --- STATE MACHINE MOTOR DC (L298N) ---
   switch (statusSekarang) {
     case JEDA:
       if (sekarang - waktuBerhenti >= JEDA_START_MS) {
-        ArahPutar arah = tentukanArah(posisiAsal, posisiTarget);
+        ArahPutar arah  = tentukanArah(posisiAsal, posisiTarget);
+        arahAktif       = arah;
+        kickstartB      = butuhTorsiB(arah);
         setMotorL298N(arah);
         waktuMulaiGerak = sekarang;
         waktuSalah      = 0;
         statusSekarang  = GERAK;
+        uint8_t pwmJalan = pwmTargetAktif(arah);
         Serial.print(F(">> [GERAK] Putar "));
         Serial.print(arah == ARAH_KE_L ? F("KIRI (ke L)") : F("KANAN (ke B)"));
         Serial.print(F(" menuju "));
-        Serial.println(namaPosisi(posisiTarget));
+        Serial.print(namaPosisi(posisiTarget));
+        Serial.print(F(" | PWM="));
+        Serial.print(pwmJalan);
+        if (kickstartB) {
+          Serial.print(F(" (Kickstart "));
+          Serial.print(PWM_KICKSTART);
+          Serial.print(F("/"));
+          Serial.print(KICKSTART_B_MS);
+          Serial.print(F("ms)"));
+        }
+        Serial.println();
       }
       break;
 
     case GERAK:
+      if (kickstartB && (sekarang - waktuMulaiGerak >= KICKSTART_B_MS)) {
+        kickstartB = false;
+        analogWrite(MOTOR_ENA, pwmTargetAktif(arahAktif));
+      }
+
       if (targetKena()) {
         posisiSekarang = posisiTarget;
+        posisiTerakhir = posisiTarget;
         mulaiRemMotor();
         Serial.print(F(">> [SAMPAI] Limit switch "));
         Serial.print(namaPosisi(posisiSekarang));
@@ -1252,6 +2230,18 @@ void loop() {
 
     case TUNGGU_DROP:
       if (sekarang - waktuDrop >= DROP_MS) {
+        if (botolDiterimaSiapPoin && !paksaBuang) {
+          #if MODE_TES_AUTO_BERAT
+          if (sesiUserAktif) {
+            wbQueueDeposit(beratBotolTerakhir, warnaBotolTerakhir);
+          } else {
+            Serial.println(F(">> [TES AUTO] Botol selesai dibuang (poin dilewati karena tidak ada sesi QR aktif)."));
+          }
+          #else
+          wbQueueDeposit(beratBotolTerakhir, warnaBotolTerakhir);
+          #endif
+          botolDiterimaSiapPoin = false;
+        }
         Serial.println(F(">> [AUTO] Botol sudah jatuh, putar KIRI menuju SW_V."));
         mulaiGerak(POS_V);
       }
@@ -1260,10 +2250,8 @@ void loop() {
     default: break;
   }
 
-  // --- STATE MACHINE ALUR BOTOL ---
   prosesSesi(sekarang);
 
-  // --- BACA PERINTAH SERIAL ---
   if (Serial.available() > 0) {
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();
@@ -1272,6 +2260,12 @@ void loop() {
     if (cmd == "v")                         perintahKeV();
     else if (cmd == "l")                    perintahKeL();
     else if (cmd == "b")                    perintahKeB();
+    else if (cmd == "buka")                 perintahBukaPintu();
+    else if (cmd == "kunci")                perintahKunciPintu();
+    else if (cmd.startsWith("setbuka "))    aturSudutBuka(cmd.substring(8));
+    else if (cmd.startsWith("torsi "))      aturModeTorsi(cmd.substring(6));
+    else if (cmd == "lampu")                infoLampuKamera();
+    else if (cmd.startsWith("lampu "))      aturKecerahanLampu(cmd.substring(6));
     else if (cmd == "acc")                  perintahAcc();
     else if (cmd == "tolak")                perintahTolak();
     else if (cmd == "stop" || cmd == "off") stopTotal();
@@ -1280,21 +2274,36 @@ void loop() {
     else if (cmd == "tare")                 tareManual();
     else if (cmd == "selesai")              keluarKalibrasi();
     else if (cmd.startsWith("cal "))        kalibrasiTimbangan(cmd.substring(4).toFloat());
-    else if (cmd.startsWith("pwm "))        aturPwmMotor(cmd.substring(4).toInt());
+    else if (cmd.startsWith("pwmb "))       aturPwmDariB(cmd.substring(5));
+    else if (cmd.startsWith("pwm "))        aturPwmMotor(cmd.substring(4));
     else if (cmd.length() > 0)              Serial.println(F(">> [?] Perintah tidak dikenal."));
   }
 
-  // --- MONITORING TIAP 500ms ---
   if (sekarang - lastReadTime >= 500) {
     lastReadTime = sekarang;
-    Serial.print(F("SW_V: "));    Serial.print(cekStandby() ? F("[ON] ") : F("off  "));
-    Serial.print(F("| SW_L: "));   Serial.print(cekPotret()  ? F("[ON] ") : F("off  "));
-    Serial.print(F("| SW_B: "));   Serial.print(cekBuang()   ? F("[ON] ") : F("off  "));
-    Serial.print(F("| IR: "));     Serial.print(cekIR()      ? F("[ADA] ") : F("---   "));
-    Serial.print(F("| User: "));   Serial.print(sesiUserAktif ? F("[AKTIF] ") : F("[kosong] "));
-    Serial.print(F("| Pos: "));    Serial.print(namaPosisi(posisiSekarang));
+    Serial.print(F("SW_V: "));    Serial.print(cekStandby()    ? F("[ON] ")    : F("off  "));
+    Serial.print(F("| SW_L: "));  Serial.print(cekPotret()     ? F("[ON] ")    : F("off  "));
+    Serial.print(F("| SW_B: "));  Serial.print(cekBuang()      ? F("[ON] ")    : F("off  "));
+    Serial.print(F("| SW_P1: ")); Serial.print(pintuTertutup   ? F("[TUTUP] ") : F("buka    "));
+    Serial.print(F("| Pintu: ")); Serial.print(pintuTerkunci   ? F("[KUNCI] ") : F("[BUKA]  "));
+    Serial.print(F("| IR: "));    Serial.print(sampahPenuh     ? F("[PENUH] ") : (cekIRTerhalang() ? F("[hold]  ") : F("[aman]  ")));
+    Serial.print(F("| US: "));
+    if (jarakUSTerakhirCm >= 0) {
+      Serial.print(jarakUSTerakhirCm, 1);
+      Serial.print(F("cm "));
+    } else {
+      Serial.print(F("-- "));
+    }
+    Serial.print(F("| Lmp: "));   Serial.print(dutyLampuAktual > 0 ? F("[ON] ") : F("off  "));
+    Serial.print(F("| User: "));  Serial.print(sesiUserAktif   ? F("[AKTIF] ") : F("[kosong] "));
+    Serial.print(F("| Pos: "));   Serial.print(namaPosisi(posisiSekarang));
+    if (posisiSekarang == POS_TIDAK_TAHU && posisiTerakhir != POS_TIDAK_TAHU) {
+      Serial.print(F(" (last: "));
+      Serial.print(namaPosisiPendek(posisiTerakhir));
+      Serial.print(F(")"));
+    }
     Serial.print(F(" | Motor: ")); Serial.print(namaMotor(statusSekarang));
-    Serial.print(F(" | Sesi: "));  Serial.print(namaSesi(sesi));
+    Serial.print(F(" | Sesi: ")); Serial.print(namaSesi(sesi));
     float gm, selGm;
     if (bacaBeratG(gm, selGm)) {
       Serial.print(F(" | Berat: "));
