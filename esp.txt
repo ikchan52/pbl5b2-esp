@@ -47,7 +47,7 @@ const char* MACHINE_TYPE = "water_charger";
 
 // ---- WiFi & server (HTTP lokal ke laptop host Windows Mobile Hotspot AquaHub) ----
 const char* WIFI_SSID   = "AquaHub";
-const char* WIFI_PASS   = "12345678";
+const char* WIFI_PASS   = "YOUR_WIFI_PASSWORD";
 const char* SERVER_BASE = "http://192.168.137.1:8000/api";
 const unsigned long PING_INTERVAL_MS      = 15000;
 const unsigned long PING_RETRY_OFFLINE_MS = 5000;

@@ -37,7 +37,7 @@ enum Sesi {                                                    // State alur bot
 
 // ================= KONFIGURASI WIFI & SERVER =================
 const char* WIFI_SSID    = "AquaHub";
-const char* WIFI_PASS    = "12345678";
+const char* WIFI_PASS    = "YOUR_WIFI_PASSWORD";
 const char* SERVER_BASE  = "http://192.168.137.1:8000/api";
 const char* MACHINE_TYPE = "waste_bin";
 
